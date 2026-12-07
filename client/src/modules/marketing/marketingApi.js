@@ -94,10 +94,10 @@ export const marketingApi = {
   },
 
   async simulateInboundMessage(from, body) {
-    const res = await apiRequest('/marketing/webhook/incoming-message', {
+    const res = await apiRequest('/marketing/simulate/incoming-message', {
       method: 'POST',
       body: JSON.stringify({ from, body }),
-    }, false);
+    }, true);
     return res.data;
   },
 

@@ -20,6 +20,7 @@ import { AppError } from '../../../core/errors/app-error.js';
 import { logAudit } from '../../../core/audit/audit-logger.js';
 import { config } from '../../../core/config/env.js';
 import { normalizePhoneNumber } from '../../marketing/services/csv-parser.service.js';
+import { normalizePakistaniCnic } from '../../../core/validation/cnic.js';
 import {
   buildPortalUrl,
   formatUploadRequestMessage,
@@ -224,8 +225,12 @@ export class AdmissionIntakeService {
 
       let studentId = null;
       const [existing] = await connection.execute(
-        `SELECT id, overall_status FROM adm_students WHERE phone_normalized = ? OR lead_id = ? LIMIT 1 FOR UPDATE`,
-        [lead.phoneNormalized, lead.leadId]
+        `SELECT s.id, s.overall_status,
+                EXISTS(SELECT 1 FROM adm_student_documents d
+                        WHERE d.student_id = s.id AND d.doc_type = ?
+                          AND d.verification_status IN (?, ?)) AS cnic_verified
+           FROM adm_students s WHERE s.phone_normalized = ? OR s.lead_id = ? LIMIT 1 FOR UPDATE`,
+        [DOCUMENT_TYPES.CNIC_FRONT, DOCUMENT_VERIFICATION_STATUS.MATCHED, DOCUMENT_VERIFICATION_STATUS.PORTAL_VERIFIED, lead.phoneNormalized, lead.leadId]
       );
 
       // Resolve all available candidate attributes from lead and mkt_leads
@@ -247,7 +252,7 @@ export class AdmissionIntakeService {
             leadEmail = leadEmail || m.email || null;
             leadCity = leadCity || m.city || null;
             leadFatherName = leadFatherName || m.father_name || null;
-            leadCnic = leadCnic || m.cnic || null;
+            leadCnic = m.cnic || leadCnic || null;
             leadFullName = leadFullName || m.full_name || null;
             leadEligibleFor = leadEligibleFor || m.eligible_for || null;
           }
@@ -256,21 +261,28 @@ export class AdmissionIntakeService {
         }
       }
 
+      const declaredCnicDigits = normalizePakistaniCnic(leadCnic);
+      if (!declaredCnicDigits) {
+        throw new AppError(422, 'CNIC_REQUIRED', 'A valid 13-digit declared CNIC is required before creating an admissions candidate.');
+      }
+      leadCnic = declaredCnicDigits;
+
       if (existing.length) {
         studentId = existing[0].id;
+        const identityIsVerified = Boolean(existing[0].cnic_verified);
         await connection.execute(
           `UPDATE adm_students
               SET lead_id = COALESCE(?, lead_id),
-                  full_name = COALESCE(?, full_name),
-                  father_name = COALESCE(?, father_name),
-                  cnic = COALESCE(?, cnic),
+                  full_name = IF(?, full_name, COALESCE(?, full_name)),
+                  father_name = IF(?, father_name, COALESCE(?, father_name)),
+                  cnic = IF(?, cnic, COALESCE(?, cnic)),
                   email = COALESCE(?, email),
                   city = COALESCE(?, city),
                   eligible_for = COALESCE(?, eligible_for),
                   fsc_obtained_marks = COALESCE(?, fsc_obtained_marks),
                   application_no = COALESCE(application_no, CONCAT('APP-2026-', LPAD(id, 4, '0')))
             WHERE id = ?`,
-          [lead.leadId, leadFullName, leadFatherName, leadCnic, leadEmail, leadCity, leadEligibleFor, lead.fscMarks, studentId]
+          [lead.leadId, identityIsVerified, leadFullName, identityIsVerified, leadFatherName, identityIsVerified, leadCnic, leadEmail, leadCity, leadEligibleFor, lead.fscMarks, studentId]
         );
       } else {
         const [insert] = await connection.execute(
@@ -300,7 +312,7 @@ export class AdmissionIntakeService {
         );
       }
 
-      // Mint initial token for all required admission documents (all 4 mandatory documents)
+      // Mint initial token for the required admission documents.
       const token = await IntakeTokenService.generateToken({
         studentId,
         allowedDocTypes: [...MANDATORY_ADMISSION_DOCUMENTS],
@@ -468,6 +480,123 @@ export class AdmissionIntakeService {
     }
   }
 
+  /** Staff upload path for files received outside the candidate portal. */
+  static async uploadStaffDocuments({ studentId, actorId, files = [] }, db = pool) {
+    if (!files.length) {
+      throw new AppError(400, 'NO_FILES_PROVIDED', 'Select at least one document to upload.');
+    }
+    if (files.length > 5) {
+      throw new AppError(400, 'TOO_MANY_FILES', 'Upload up to five documents at a time.');
+    }
+
+    const connection = await db.getConnection();
+    const uploadedObjects = [];
+    let committed = false;
+    let commitAttempted = false;
+    try {
+      await connection.beginTransaction();
+      const [students] = await connection.execute(
+        `SELECT id, full_name, overall_status FROM adm_students WHERE id = ? FOR UPDATE`,
+        [studentId]
+      );
+      if (!students.length) throw new AppError(404, 'STUDENT_NOT_FOUND', 'The selected student record was not found.');
+
+      const savedDocuments = [];
+      for (const file of files) {
+        const docType = file.fieldname;
+        if (!Object.values(DOCUMENT_TYPES).includes(docType)) {
+          throw new AppError(400, 'INVALID_DOCUMENT_TYPE', `Unsupported document type: ${docType || 'unknown'}.`);
+        }
+
+        const rawMime = String(file.mimetype || '').toLowerCase();
+        const effectiveMime = (rawMime === 'image/jpg' || rawMime === 'image/pjpeg') ? 'image/jpeg' : rawMime;
+        file.mimetype = effectiveMime;
+        const signatures = {
+          'image/jpeg': file.buffer?.[0] === 0xff && file.buffer?.[1] === 0xd8 && file.buffer?.[2] === 0xff,
+          'image/png': file.buffer?.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])),
+          'application/pdf': file.buffer?.subarray(0, 5).toString('ascii') === '%PDF-',
+        };
+        if (!signatures[effectiveMime]) {
+          throw new AppError(400, 'INVALID_FILE_CONTENT', `${docType} is not a valid ${effectiveMime || 'document'} file.`);
+        }
+
+        const uploadResult = await StorageService.uploadFile({
+          buffer: file.buffer,
+          originalFilename: file.originalname,
+          mimeType: effectiveMime,
+          studentId,
+          docType,
+        });
+        uploadedObjects.push(uploadResult);
+
+        const [insert] = await connection.execute(
+          `INSERT INTO adm_student_documents (
+             student_id, token_id, doc_type, original_filename, file_mime, file_size,
+             storage_provider, storage_key, storage_state, verification_status
+           ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            studentId,
+            docType,
+            String(file.originalname || 'document').replace(/[\\/\u0000-\u001f]/g, '_').slice(0, 240),
+            effectiveMime,
+            file.size,
+            uploadResult.storageProvider,
+            uploadResult.storageKey,
+            STORAGE_STATE.ACTIVE_R2,
+            DOCUMENT_VERIFICATION_STATUS.PENDING,
+          ]
+        );
+
+        const document = { documentId: insert.insertId, docType, filename: file.originalname };
+        savedDocuments.push(document);
+        await dispatchJob({
+          queueName: 'ocr_intake',
+          jobType: EVENT_TYPES.PROCESS_OCR_DOCUMENT,
+          payload: {
+            documentId: document.documentId,
+            studentId,
+            docType,
+            r2Key: uploadResult.storageKey,
+            fileMime: effectiveMime,
+          },
+          connection,
+        });
+      }
+
+      await connection.execute(
+        `UPDATE adm_students
+            SET overall_status = ?, verified_at = NULL, verified_by = NULL
+          WHERE id = ?`,
+        [STUDENT_OVERALL_STATUS.UNDER_REVIEW, studentId]
+      );
+      await logAudit({
+        actorType: 'USER',
+        actorId,
+        eventCategory: 'VERIFICATION',
+        action: 'STAFF_DOCUMENT_UPLOAD',
+        entityTable: 'adm_students',
+        entityId: String(studentId),
+        before: { overallStatus: students[0].overall_status },
+        after: { documents: savedDocuments, uploadedBy: actorId },
+        connection,
+      });
+
+      commitAttempted = true;
+      await connection.commit();
+      committed = true;
+      return { studentId, documents: savedDocuments, documentsCount: savedDocuments.length, status: STUDENT_OVERALL_STATUS.UNDER_REVIEW };
+    } catch (err) {
+      if (!committed) await connection.rollback();
+      if (!commitAttempted) {
+        await Promise.allSettled(uploadedObjects.map((file) => StorageService.deleteFile(file.storageKey, file.storageProvider)))
+          .then((results) => results.filter((result) => result.status === 'rejected').forEach((result) => console.error('Staff upload cleanup failed:', result.reason?.message)));
+      }
+      throw err;
+    } finally {
+      connection.release();
+    }
+  }
+
   /**
    * Outbox worker job handler for PROCESS_OCR_DOCUMENT
    */
@@ -545,14 +674,6 @@ export class AdmissionIntakeService {
         ]
       );
 
-      // Auto-complete candidate profile in adm_students for any fields currently NULL
-      await this.syncExtractedDataToStudent({
-        studentId,
-        docType: docRow.doc_type,
-        extracted: ocrResult.extracted,
-        connection,
-      });
-
       // Run Verification Decision Workflow (Condition A, B, C)
       const decision = await VerificationDecisionService.evaluateDocumentVerification({
         documentId,
@@ -560,6 +681,71 @@ export class AdmissionIntakeService {
         docType: docRow.doc_type,
         extractedOcr: { ...ocrResult.extracted, source: ocrResult.source, isMock: ocrResult.isMock },
         portalVerification: portalResult,
+        connection,
+      });
+
+      await connection.commit();
+      if (decision?.overallStatus === STUDENT_OVERALL_STATUS.VERIFIED) {
+        this.triggerAutoSeetLookup(studentId);
+      }
+      return decision;
+    } catch (err) {
+      await connection.rollback();
+      throw err;
+    } finally {
+      connection.release();
+    }
+  }
+
+  /**
+   * Runs the decision stage for OCR already saved while the CNIC anchor was
+   * still pending. This avoids re-running OCR and preserves the CNIC-first order.
+   */
+  static async processStagedDocumentVerificationJob({ documentId, studentId }, db = pool) {
+    const connection = await db.getConnection();
+    try {
+      await connection.beginTransaction();
+      const [rows] = await connection.execute(
+        `SELECT d.id, d.doc_type, d.extracted_data, d.portal_verification_data,
+                s.full_name, s.father_name, s.cnic
+           FROM adm_student_documents d
+           JOIN adm_students s ON s.id = d.student_id
+          WHERE d.id = ? AND d.student_id = ?
+            AND d.verification_status = ? AND d.extracted_data IS NOT NULL
+          FOR UPDATE`,
+        [documentId, studentId, DOCUMENT_VERIFICATION_STATUS.PENDING]
+      );
+      if (!rows.length) {
+        await connection.commit();
+        return { status: 'SKIPPED', reason: 'STAGED_DOCUMENT_ALREADY_DECIDED_OR_NOT_FOUND' };
+      }
+
+      const row = rows[0];
+      const [verifiedCnic] = await connection.execute(
+        `SELECT id FROM adm_student_documents
+          WHERE student_id = ? AND doc_type = ? AND verification_status IN (?, ?)
+          LIMIT 1`,
+        [studentId, DOCUMENT_TYPES.CNIC_FRONT, DOCUMENT_VERIFICATION_STATUS.MATCHED, DOCUMENT_VERIFICATION_STATUS.PORTAL_VERIFIED]
+      );
+      if (!verifiedCnic.length) {
+        await connection.commit();
+        return { status: 'AWAITING_VERIFIED_CNIC' };
+      }
+
+      await connection.execute(
+        `UPDATE adm_student_documents SET verification_status = ? WHERE id = ? AND student_id = ?`,
+        [DOCUMENT_VERIFICATION_STATUS.OCR_PROCESSING, documentId, studentId]
+      );
+      const extractedOcr = typeof row.extracted_data === 'string' ? JSON.parse(row.extracted_data) : row.extracted_data;
+      const portalVerification = typeof row.portal_verification_data === 'string'
+        ? JSON.parse(row.portal_verification_data)
+        : row.portal_verification_data;
+      const decision = await VerificationDecisionService.evaluateDocumentVerification({
+        documentId,
+        studentId,
+        docType: row.doc_type,
+        extractedOcr,
+        portalVerification,
         connection,
       });
 
@@ -669,14 +855,6 @@ export class AdmissionIntakeService {
           documentId,
         ]
       );
-
-      // Sync extracted candidate data to profile
-      await this.syncExtractedDataToStudent({
-        studentId,
-        docType: docRow.doc_type,
-        extracted: ocrResult.extracted,
-        connection,
-      });
 
       // Re-evaluate verification decision
       const decision = await VerificationDecisionService.evaluateDocumentVerification({
@@ -982,13 +1160,13 @@ export class AdmissionIntakeService {
     let matricTotalMarksVal = null;
     let cityVal = null;
 
-    if (extracted.candidateName || extracted.name || extracted.full_name) {
+    if (docType === DOCUMENT_TYPES.CNIC_FRONT && (extracted.candidateName || extracted.name || extracted.full_name)) {
       const rawCandidate = extracted.candidateName || extracted.name || extracted.full_name;
       const cleanCandidate = String(rawCandidate).trim().replace(/\s+/g, ' ');
       if (cleanCandidate.length >= 2) fullNameVal = cleanCandidate;
     }
 
-    if (extracted.fatherName || extracted.father_name) {
+    if (docType === DOCUMENT_TYPES.CNIC_FRONT && (extracted.fatherName || extracted.father_name)) {
       const rawFather = extracted.fatherName || extracted.father_name;
       const cleanFather = String(rawFather).trim().replace(/\s+/g, ' ');
       if (cleanFather.length >= 2) fatherNameVal = cleanFather;
@@ -1524,7 +1702,10 @@ export class AdmissionIntakeService {
       await connection.beginTransaction();
 
       const [studentRows] = await connection.execute(
-        `SELECT id, cnic, overall_status, fsc_obtained_marks, matric_obtained_marks, phone_normalized, full_name FROM adm_students WHERE id = ? FOR UPDATE`,
+        `SELECT s.id, s.cnic, s.overall_status, s.fsc_obtained_marks, s.matric_obtained_marks,
+                s.phone_normalized, s.full_name, l.cnic AS lead_cnic
+           FROM adm_students s LEFT JOIN mkt_leads l ON l.id = s.lead_id
+          WHERE s.id = ? FOR UPDATE`,
         [studentId]
       );
       if (!studentRows.length) throw new AppError(404, 'STUDENT_NOT_FOUND', 'Student not found.');
@@ -1540,6 +1721,94 @@ export class AdmissionIntakeService {
         targetDocument = documentRows[0];
       }
 
+      let cnicDocumentExtracted = null;
+      let declaredCnic = normalizePakistaniCnic(studentBefore.lead_cnic || studentBefore.cnic);
+      let uploadedCnic = null;
+      let hasVerifiedCnic = false;
+      const [cnicDocuments] = await connection.execute(
+        `SELECT id, verification_status, extracted_data FROM adm_student_documents
+          WHERE student_id = ? AND doc_type = ? ORDER BY id DESC`,
+        [studentId, DOCUMENT_TYPES.CNIC_FRONT]
+      );
+      const approvedCnicRecord = cnicDocuments.find((doc) =>
+        doc.verification_status === DOCUMENT_VERIFICATION_STATUS.MATCHED ||
+        doc.verification_status === DOCUMENT_VERIFICATION_STATUS.PORTAL_VERIFIED
+      );
+      hasVerifiedCnic = Boolean(approvedCnicRecord);
+      const sourceCnicRecord = targetDocument?.doc_type === DOCUMENT_TYPES.CNIC_FRONT
+        ? targetDocument
+        : approvedCnicRecord || cnicDocuments[0];
+      if (sourceCnicRecord?.extracted_data) {
+        cnicDocumentExtracted = typeof sourceCnicRecord.extracted_data === 'string'
+          ? JSON.parse(sourceCnicRecord.extracted_data)
+          : sourceCnicRecord.extracted_data;
+        uploadedCnic = normalizePakistaniCnic(cnicDocumentExtracted?.cnic);
+      }
+
+      if (['APPROVE', 'OVERRIDE_MARKS'].includes(action)) {
+        const approvingCnic = targetDocument?.doc_type === DOCUMENT_TYPES.CNIC_FRONT;
+        if (!hasVerifiedCnic && !approvingCnic) {
+          throw new AppError(409, 'CNIC_NOT_VERIFIED', 'Verify the declared CNIC against the uploaded card before approving other documents.');
+        }
+        if (approvingCnic || !documentId) {
+          if (!declaredCnic || !uploadedCnic || declaredCnic !== uploadedCnic || !cnicDocumentExtracted?.candidateName) {
+            throw new AppError(409, 'CNIC_CONFLICT', 'The uploaded CNIC number must exactly match the declared 13-digit CNIC and its name must be readable before approval.');
+          }
+        }
+        if (documentId && targetDocument && !approvingCnic) {
+          const targetExtracted = typeof targetDocument.extracted_data === 'string'
+            ? JSON.parse(targetDocument.extracted_data)
+            : (targetDocument.extracted_data || {});
+          if (targetDocument.doc_type === DOCUMENT_TYPES.CNIC_BACK) {
+            const backCnic = normalizePakistaniCnic(targetExtracted.cnic);
+            if (!uploadedCnic || !backCnic || uploadedCnic !== backCnic) {
+              throw new AppError(409, 'IDENTITY_CONFLICT', 'The CNIC back number must match the verified CNIC front before approval.');
+            }
+          } else {
+            const cnicName = String(cnicDocumentExtracted?.candidateName || '').trim();
+            const targetName = targetExtracted.candidateName || targetExtracted.name || targetExtracted.full_name;
+            const nameMatch = IdentityMatcherService.compareIdentityNames(targetName, cnicName);
+            if (!cnicName || nameMatch.outcome !== 'MATCH') {
+              throw new AppError(409, 'IDENTITY_CONFLICT', `The ${targetDocument.doc_type.replace(/_/g, ' ')} name must match the verified CNIC name before approval.`);
+            }
+            if (targetExtracted.fatherName && cnicDocumentExtracted?.fatherName) {
+              const fatherMatch = IdentityMatcherService.compareIdentityNames(targetExtracted.fatherName, cnicDocumentExtracted.fatherName);
+              if (fatherMatch.outcome !== 'MATCH') {
+                throw new AppError(409, 'IDENTITY_CONFLICT', `The ${targetDocument.doc_type.replace(/_/g, ' ')} father's name must match the verified CNIC record before approval.`);
+              }
+            }
+            const targetCnic = normalizePakistaniCnic(targetExtracted.cnic);
+            if (targetCnic && targetCnic !== uploadedCnic) {
+              throw new AppError(409, 'IDENTITY_CONFLICT', `The ${targetDocument.doc_type.replace(/_/g, ' ')} CNIC must match the verified CNIC record before approval.`);
+            }
+          }
+        }
+        if (!documentId) {
+          const [requiredDocuments] = await connection.execute(
+            `SELECT doc_type, extracted_data FROM adm_student_documents WHERE student_id = ?`,
+            [studentId]
+          );
+          const uploadedTypes = new Set(requiredDocuments.map((doc) => doc.doc_type));
+          if (!MANDATORY_ADMISSION_DOCUMENTS.every((type) => uploadedTypes.has(type))) {
+            throw new AppError(409, 'REQUIRED_DOCUMENTS_MISSING', 'Upload CNIC Front, FSc, and Matric documents before approving the full dossier.');
+          }
+          const cnicName = String(cnicDocumentExtracted.candidateName).trim();
+          for (const doc of requiredDocuments.filter((item) => item.doc_type !== DOCUMENT_TYPES.CNIC_FRONT)) {
+            const extracted = typeof doc.extracted_data === 'string' ? JSON.parse(doc.extracted_data) : doc.extracted_data;
+            const nameMatch = IdentityMatcherService.compareIdentityNames(extracted?.candidateName, cnicName);
+            if (nameMatch.outcome !== 'MATCH') {
+              throw new AppError(409, 'IDENTITY_CONFLICT', `The ${doc.doc_type.replace(/_/g, ' ')} name must match the verified CNIC name before whole-dossier approval.`);
+            }
+            if (extracted?.fatherName && cnicDocumentExtracted.fatherName) {
+              const fatherMatch = IdentityMatcherService.compareIdentityNames(extracted.fatherName, cnicDocumentExtracted.fatherName);
+              if (fatherMatch.outcome !== 'MATCH') {
+                throw new AppError(409, 'IDENTITY_CONFLICT', `The ${doc.doc_type.replace(/_/g, ' ')} father's name must match the verified CNIC record before whole-dossier approval.`);
+              }
+            }
+          }
+        }
+      }
+
       if (action === 'APPROVE') {
         if (!documentId) {
           await connection.execute(
@@ -1552,7 +1821,12 @@ export class AdmissionIntakeService {
             `UPDATE adm_students SET overall_status = ?, verified_at = CURRENT_TIMESTAMP(3), verified_by = ? WHERE id = ?`,
             [STUDENT_OVERALL_STATUS.VERIFIED, effectiveActorId, studentId]
           );
+          await connection.execute(
+            `UPDATE adm_students SET cnic = ? WHERE id = ?`,
+            [uploadedCnic, studentId]
+          );
           await VerificationDecisionService.syncVerifiedStudentNames({ studentId, connection });
+          await VerificationDecisionService.queueStagedIdentityDocuments({ studentId, connection });
         } else {
           await connection.execute(
             `UPDATE adm_student_documents SET verification_status = ?, verified_at = CURRENT_TIMESTAMP(3),
@@ -1571,6 +1845,12 @@ export class AdmissionIntakeService {
               connection,
             });
           }
+          if (targetDocument?.doc_type === DOCUMENT_TYPES.CNIC_FRONT) {
+            await connection.execute(
+              `UPDATE adm_students SET cnic = ? WHERE id = ?`,
+              [uploadedCnic, studentId]
+            );
+          }
           // Check if all mandatory documents are matched (CNIC Front, FSc, Matric)
           const [verifiedDocs] = await connection.execute(
             `SELECT doc_type FROM adm_student_documents
@@ -1581,8 +1861,8 @@ export class AdmissionIntakeService {
           const allMandatoryVerified = MANDATORY_ADMISSION_DOCUMENTS.every((t) => verifiedTypes.has(t));
 
           const [pending] = await connection.execute(
-            `SELECT id FROM adm_student_documents WHERE student_id = ? AND verification_status NOT IN (?, ?)`,
-            [studentId, DOCUMENT_VERIFICATION_STATUS.MATCHED, DOCUMENT_VERIFICATION_STATUS.PORTAL_VERIFIED]
+            `SELECT id FROM adm_student_documents WHERE student_id = ? AND doc_type <> ? AND verification_status NOT IN (?, ?)`,
+            [studentId, DOCUMENT_TYPES.DOMICILE, DOCUMENT_VERIFICATION_STATUS.MATCHED, DOCUMENT_VERIFICATION_STATUS.PORTAL_VERIFIED]
           );
 
           if (!pending.length && allMandatoryVerified) {
@@ -1591,6 +1871,9 @@ export class AdmissionIntakeService {
             await connection.execute(`UPDATE adm_students SET overall_status = ?, verified_at = NULL, verified_by = NULL WHERE id = ?`, [STUDENT_OVERALL_STATUS.UNDER_REVIEW, studentId]);
           }
           await VerificationDecisionService.syncVerifiedStudentNames({ studentId, connection });
+          if (targetDocument?.doc_type === DOCUMENT_TYPES.CNIC_FRONT) {
+            await VerificationDecisionService.queueStagedIdentityDocuments({ studentId, connection });
+          }
           await this._queueManualArchive({ targetDocument, studentId, studentCnic: studentBefore.cnic, connection });
         }
       } else if (action === 'OVERRIDE_MARKS') {
@@ -1652,7 +1935,7 @@ export class AdmissionIntakeService {
         const verifiedTypes = new Set(verifiedDocs.map((d) => d.doc_type));
         const allMandatoryVerified = MANDATORY_ADMISSION_DOCUMENTS.every((t) => verifiedTypes.has(t));
 
-        const [pending] = await connection.execute(`SELECT id FROM adm_student_documents WHERE student_id = ? AND verification_status NOT IN (?, ?)`, [studentId, DOCUMENT_VERIFICATION_STATUS.MATCHED, DOCUMENT_VERIFICATION_STATUS.PORTAL_VERIFIED]);
+        const [pending] = await connection.execute(`SELECT id FROM adm_student_documents WHERE student_id = ? AND doc_type <> ? AND verification_status NOT IN (?, ?)`, [studentId, DOCUMENT_TYPES.DOMICILE, DOCUMENT_VERIFICATION_STATUS.MATCHED, DOCUMENT_VERIFICATION_STATUS.PORTAL_VERIFIED]);
         if (!pending.length && allMandatoryVerified) {
           await connection.execute(`UPDATE adm_students SET overall_status = ?, verified_at = CURRENT_TIMESTAMP(3), verified_by = ? WHERE id = ?`, [STUDENT_OVERALL_STATUS.VERIFIED, effectiveActorId, studentId]);
         } else {
@@ -1855,6 +2138,7 @@ export class AdmissionIntakeService {
    * On-demand gazette lookup for a candidate marksheet document
    */
   static async searchGazetteForDocument({ documentId, actorId, db = pool }) {
+    let decision = null;
     const [docs] = await db.query(
       `SELECT d.id, d.student_id, d.doc_type, d.extracted_data, d.portal_verification_data,
               s.full_name, s.fsc_obtained_marks, s.matric_obtained_marks
@@ -1869,6 +2153,9 @@ export class AdmissionIntakeService {
     }
 
     const doc = docs[0];
+    if (![DOCUMENT_TYPES.FSC_MARKSHEET, DOCUMENT_TYPES.MATRIC_MARKSHEET].includes(doc.doc_type)) {
+      throw new AppError(400, 'UNSUPPORTED_DOCUMENT_TYPE', 'Official result lookup is only available for FSc and Matric marksheets.');
+    }
     const extracted = typeof doc.extracted_data === 'string' ? JSON.parse(doc.extracted_data) : (doc.extracted_data || {});
 
     if (!extracted?.rollNumber) {
@@ -1888,26 +2175,18 @@ export class AdmissionIntakeService {
 
     if (isMatching) {
       await db.execute(
-        `UPDATE adm_student_documents
-            SET portal_verification_data = ?,
-                verification_status = ?,
-                verified_at = CURRENT_TIMESTAMP(3)
-          WHERE id = ?`,
-        [JSON.stringify(portalResult), DOCUMENT_VERIFICATION_STATUS.MATCHED, documentId]
+        `UPDATE adm_student_documents SET portal_verification_data = ? WHERE id = ?`,
+        [JSON.stringify(portalResult), documentId]
       );
-      // Check if all student documents are verified
-      const [pendingDocs] = await db.query(
-        `SELECT id FROM adm_student_documents WHERE student_id = ? AND verification_status NOT IN (?, ?)`,
-        [doc.student_id, DOCUMENT_VERIFICATION_STATUS.MATCHED, DOCUMENT_VERIFICATION_STATUS.PORTAL_VERIFIED]
-      );
-      if (pendingDocs.length === 0) {
-        await db.execute(
-          `UPDATE adm_students SET overall_status = ? WHERE id = ?`,
-          [STUDENT_OVERALL_STATUS.VERIFIED, doc.student_id]
-        );
-        this.triggerAutoSeetLookup(doc.student_id);
-      }
-      await VerificationDecisionService.syncVerifiedStudentNames({ studentId: doc.student_id, connection: db });
+      decision = await VerificationDecisionService.evaluateDocumentVerification({
+        documentId,
+        studentId: doc.student_id,
+        docType: doc.doc_type,
+        extractedOcr: extractedForLookup,
+        portalVerification: portalResult,
+        connection: db,
+      });
+      if (decision?.overallStatus === STUDENT_OVERALL_STATUS.VERIFIED) this.triggerAutoSeetLookup(doc.student_id);
     } else {
       await db.execute(
         `UPDATE adm_student_documents
@@ -1943,6 +2222,7 @@ export class AdmissionIntakeService {
       documentId,
       studentId: doc.student_id,
       portalVerification: portalResult,
+      decision,
       gazetteResult: portalResult.sourceType === 'GAZETTE' ? portalResult : null,
     };
   }

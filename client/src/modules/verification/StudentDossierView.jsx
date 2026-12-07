@@ -11,7 +11,20 @@ import {
   IconClose,
   IconEye,
   IconArrowLeft,
+  IconUploadCloud,
+  IconPlus,
+  IconTrash,
 } from '../../core/icons/Icons.jsx';
+
+const STAFF_UPLOAD_DOCUMENT_TYPES = [
+  { value: 'FSC_MARKSHEET', label: 'FSc / HSSC Marksheet' },
+  { value: 'MATRIC_MARKSHEET', label: 'Matric / SSC Marksheet' },
+  { value: 'CNIC_FRONT', label: 'CNIC / B-Form Front' },
+  { value: 'CNIC_BACK', label: 'CNIC / B-Form Back' },
+  { value: 'DOMICILE', label: 'Domicile Certificate' },
+  { value: 'EQUIVALENCE_CERTIFICATE', label: 'Equivalence Certificate' },
+  { value: 'OTHER', label: 'Other Supporting Document' },
+];
 
 export function StudentDossierView({ studentId, onBack, onActionComplete }) {
   const [loading, setLoading] = useState(true);
@@ -24,6 +37,9 @@ export function StudentDossierView({ studentId, onBack, onActionComplete }) {
   const [reviewNotes, setReviewNotes] = useState('');
   const [searchingGazetteDocId, setSearchingGazetteDocId] = useState(null);
   const [reprocessingDocId, setReprocessingDocId] = useState(null);
+  const [showManualUpload, setShowManualUpload] = useState(false);
+  const [manualUploads, setManualUploads] = useState([{ id: 1, docType: 'FSC_MARKSHEET', file: null }]);
+  const [manualUploadBusy, setManualUploadBusy] = useState(false);
 
   // Collapsible toggle states (irrelevant / verbose data hidden by default)
   const [showIdentityDetails, setShowIdentityDetails] = useState(false);
@@ -159,8 +175,64 @@ export function StudentDossierView({ studentId, onBack, onActionComplete }) {
     }
   }
 
+  function addManualUploadRow() {
+    if (manualUploads.length >= 5) return;
+    const usedTypes = new Set(manualUploads.map((item) => item.docType));
+    const nextType = STAFF_UPLOAD_DOCUMENT_TYPES.find((item) => !usedTypes.has(item.value))?.value || 'OTHER';
+    setManualUploads((items) => [...items, { id: Date.now(), docType: nextType, file: null }]);
+  }
+
+  function updateManualUpload(id, changes) {
+    setManualUploads((items) => items.map((item) => item.id === id ? { ...item, ...changes } : item));
+  }
+
+  async function handleManualUpload(event) {
+    event.preventDefault();
+    const selected = manualUploads.filter((item) => item.file);
+    if (!selected.length) {
+      setNotice({ type: 'warning', message: 'Choose a file', detail: 'Select at least one document file to upload.' });
+      return;
+    }
+    if (selected.length !== manualUploads.length) {
+      setNotice({ type: 'warning', message: 'A document file is missing', detail: 'Choose a file for each selected document type, or remove the empty row.' });
+      return;
+    }
+    const invalidFile = selected.find(({ file }) => file.size > 5 * 1024 * 1024 || !['image/jpeg', 'image/png', 'application/pdf'].includes(file.type));
+    if (invalidFile) {
+      setNotice({ type: 'warning', message: 'Unsupported document file', detail: 'Use a JPEG, PNG, or PDF file no larger than 5 MB.' });
+      return;
+    }
+
+    setManualUploadBusy(true);
+    setNotice(null);
+    try {
+      const formData = new FormData();
+      selected.forEach(({ docType, file }) => formData.append(docType, file));
+      const result = await verificationApi.uploadStudentDocuments(studentId, formData);
+      setNotice({
+        type: 'success',
+        message: `${result.documentsCount} document${result.documentsCount === 1 ? '' : 's'} uploaded`,
+        detail: 'The documents are saved and queued for OCR and the normal verification workflow.',
+      });
+      setShowManualUpload(false);
+      setManualUploads([{ id: Date.now(), docType: 'FSC_MARKSHEET', file: null }]);
+      await loadDossier(true);
+      if (result.documents?.[0]?.documentId) setSelectedDocumentId(String(result.documents[0].documentId));
+      onActionComplete?.();
+    } catch (err) {
+      setNotice({ type: 'error', message: 'Manual document upload failed.', detail: formatUserError(err, 'Could not upload the selected documents.') });
+    } finally {
+      setManualUploadBusy(false);
+    }
+  }
+
   useEffect(() => {
     loadDossier();
+  }, [studentId]);
+
+  useEffect(() => {
+    setShowManualUpload(false);
+    setManualUploads([{ id: Date.now(), docType: 'FSC_MARKSHEET', file: null }]);
   }, [studentId]);
 
   // Auto-poll if any document is still in PENDING or OCR_PROCESSING state
@@ -440,12 +512,11 @@ export function StudentDossierView({ studentId, onBack, onActionComplete }) {
     declaredMarks !== null &&
     Number(ocr.obtainedMarks) !== Number(declaredMarks);
 
-  // Mandatory checklist logic
+  // Required-document checklist logic
   const mandatoryDocsConfig = [
     { type: 'CNIC_FRONT', label: 'CNIC / B-Form' },
     { type: 'FSC_MARKSHEET', label: 'FSc Marksheet' },
     { type: 'MATRIC_MARKSHEET', label: 'Matric Marksheet' },
-    { type: 'DOMICILE', label: 'Domicile' },
   ];
   const matchedDocTypes = new Set(
     documents
@@ -514,6 +585,15 @@ export function StudentDossierView({ studentId, onBack, onActionComplete }) {
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
+              onClick={() => setShowManualUpload((open) => !open)}
+              disabled={loading || manualUploadBusy}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-blue-700 px-3 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50"
+            >
+              <IconUploadCloud className="size-3.5" />
+              <span>Upload Documents</span>
+            </button>
+            <button
+              type="button"
               onClick={() => loadDossier(false)}
               disabled={loading}
               className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 shadow-2xs transition cursor-pointer"
@@ -524,6 +604,72 @@ export function StudentDossierView({ studentId, onBack, onActionComplete }) {
           </div>
         </div>
       </div>
+
+      {showManualUpload && (
+        <form onSubmit={handleManualUpload} className="rounded-2xl border border-blue-200 bg-blue-50/60 p-5 shadow-xs space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="m-0 text-sm font-bold text-slate-900">Upload documents for {student?.full_name || 'this student'}</h2>
+              <p className="m-0 mt-1 text-xs text-slate-600">Files go directly to secure storage, then enter the same OCR and verification workflow as candidate uploads.</p>
+            </div>
+            <span className="text-[11px] font-medium text-slate-500">JPEG, PNG, or PDF · up to 5 MB each · max 5 files</span>
+          </div>
+
+          <div className="space-y-2.5">
+            {manualUploads.map((item) => {
+              const usedByOtherRows = new Set(manualUploads.filter((other) => other.id !== item.id).map((other) => other.docType));
+              return (
+                <div key={item.id} className="grid grid-cols-1 gap-2 rounded-xl border border-blue-100 bg-white p-3 sm:grid-cols-[minmax(180px,0.8fr)_minmax(220px,1.2fr)_auto] sm:items-center">
+                  <select
+                    value={item.docType}
+                    onChange={(event) => updateManualUpload(item.id, { docType: event.target.value })}
+                    className="rounded-lg border border-slate-200 px-2.5 py-2 text-xs text-slate-800"
+                    aria-label="Document type"
+                  >
+                    {STAFF_UPLOAD_DOCUMENT_TYPES.map((type) => (
+                      <option key={type.value} value={type.value} disabled={usedByOtherRows.has(type.value)}>{type.label}</option>
+                    ))}
+                  </select>
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png,application/pdf,.jpg,.jpeg,.png,.pdf"
+                    onChange={(event) => updateManualUpload(item.id, { file: event.target.files?.[0] || null })}
+                    className="block w-full text-xs text-slate-700 file:mr-3 file:rounded-lg file:border-0 file:bg-slate-100 file:px-3 file:py-2 file:text-xs file:font-semibold file:text-slate-700"
+                    aria-label="Choose document file"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setManualUploads((items) => items.length > 1 ? items.filter((entry) => entry.id !== item.id) : items.map((entry) => entry.id === item.id ? { ...entry, id: Date.now(), file: null } : entry))}
+                    disabled={manualUploadBusy}
+                    className="inline-flex items-center justify-center rounded-lg border border-slate-200 p-2 text-slate-500 hover:bg-rose-50 hover:text-rose-700"
+                    aria-label="Remove document row"
+                    title="Remove row"
+                  >
+                    <IconTrash className="size-4" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <button
+              type="button"
+              onClick={addManualUploadRow}
+              disabled={manualUploads.length >= 5 || manualUploads.length >= STAFF_UPLOAD_DOCUMENT_TYPES.length}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-white px-3 py-2 text-xs font-semibold text-blue-800 hover:bg-blue-50 disabled:opacity-50"
+            >
+              <IconPlus className="size-3.5" /> Add another document
+            </button>
+            <div className="flex items-center gap-2">
+              <button type="button" onClick={() => setShowManualUpload(false)} disabled={manualUploadBusy} className="rounded-lg px-3 py-2 text-xs font-semibold text-slate-600 hover:bg-white">Cancel</button>
+              <button type="submit" disabled={manualUploadBusy} className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50">
+                {manualUploadBusy ? 'Uploading and queuing OCR…' : 'Upload and Process'}
+              </button>
+            </div>
+          </div>
+        </form>
+      )}
 
       {loading ? (
         <div className="grid place-content-center py-20 text-slate-400 rounded-2xl border border-slate-200 bg-white">
@@ -613,11 +759,11 @@ export function StudentDossierView({ studentId, onBack, onActionComplete }) {
               )}
             </div>
 
-            {/* Mandatory Checklist & Audit Link */}
+            {/* Required Documents Checklist & Audit Link */}
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2.5">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                  Mandatory Checklist:
+                  Required Documents:
                 </span>
                 {mandatoryDocsConfig.map((m) => {
                   const isDone = matchedDocTypes.has(m.type);

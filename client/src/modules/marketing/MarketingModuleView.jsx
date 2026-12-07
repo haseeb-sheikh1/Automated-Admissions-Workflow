@@ -925,14 +925,14 @@ export function MarketingModuleView() {
           {preview && (
             <div className="bg-white border border-slate-200/90 rounded-2xl p-6 shadow-xs space-y-6">
               {/* Stat Cards */}
-              <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+              <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
                 <div className="p-3.5 rounded-xl bg-slate-50/70 border border-slate-200/80">
                   <div className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider">File Rows Total</div>
                   <div className="text-2xl font-bold font-mono text-slate-900 mt-1">{preview.totalRows}</div>
                 </div>
 
                 <div className="p-3.5 rounded-xl bg-emerald-50/60 border border-emerald-200/80">
-                  <div className="text-[11px] font-semibold text-emerald-800 uppercase tracking-wider">Ready for Ingestion</div>
+                  <div className="text-[11px] font-semibold text-emerald-800 uppercase tracking-wider">Ready for Outreach</div>
                   <div className="text-2xl font-bold font-mono text-emerald-700 mt-1">{preview.validCount}</div>
                 </div>
 
@@ -944,6 +944,10 @@ export function MarketingModuleView() {
                 <div className="p-3.5 rounded-xl bg-rose-50/60 border border-rose-200/80">
                   <div className="text-[11px] font-semibold text-rose-800 uppercase tracking-wider">Invalid Phone Numbers</div>
                   <div className="text-2xl font-bold font-mono text-rose-700 mt-1">{preview.invalidPhoneCount}</div>
+                </div>
+                <div className="p-3.5 rounded-xl bg-rose-50/60 border border-rose-200/80">
+                  <div className="text-[11px] font-semibold text-rose-800 uppercase tracking-wider">Invalid CNIC Values</div>
+                  <div className="text-2xl font-bold font-mono text-rose-700 mt-1">{preview.invalidCnicCount || 0}</div>
                 </div>
               </div>
 
@@ -983,8 +987,8 @@ export function MarketingModuleView() {
                             {r.fscMarks ? `${r.fscMarks}/1100` : '—'}
                           </td>
                           <td className="px-4 py-2.5">
-                            <StatusBadge tone={r.status === 'VALID' ? 'success' : 'danger'}>
-                              {r.status === 'VALID' ? 'Ready' : r.status === 'DUPLICATE_IN_DB' ? 'Already in Database' : 'Check number'}
+                            <StatusBadge tone={['VALID', 'AWAITING_CNIC'].includes(r.status) ? 'success' : 'danger'}>
+                              {r.status === 'VALID' ? 'Ready' : r.status === 'AWAITING_CNIC' ? 'Bot must collect CNIC' : r.status === 'DUPLICATE_IN_DB' ? 'Already in Database' : r.status === 'INVALID_CNIC' ? 'Invalid CNIC' : 'Check number'}
                             </StatusBadge>
                           </td>
                         </tr>
@@ -1889,10 +1893,13 @@ export function MarketingModuleView() {
 
                 <div>
                   <label className="block text-xs font-semibold text-slate-800 mb-1">
-                    CNIC / B-Form Number
+                    CNIC / B-Form Number{editForm.eligibilityStatus === 'ELIGIBLE' || editForm.conversationState === 'QUALIFIED' ? ' *' : ''}
                   </label>
                   <input
                     type="text"
+                    required={editForm.eligibilityStatus === 'ELIGIBLE' || editForm.conversationState === 'QUALIFIED'}
+                    pattern="(?:[0-9]{13}|[0-9]{5}-[0-9]{7}-[0-9])"
+                    title="Enter a valid 13-digit CNIC or Form-B number."
                     value={editForm.cnic}
                     onChange={(e) => setEditForm((prev) => ({ ...prev, cnic: e.target.value }))}
                     placeholder="e.g. 82101-1234567-1"

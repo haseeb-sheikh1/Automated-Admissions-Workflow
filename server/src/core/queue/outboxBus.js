@@ -70,21 +70,26 @@ export async function extendLease(jobId, lockOwner) {
   );
 }
 
-export async function retryJob(job, lockOwner, error) {
+export async function retryJob(job, lockOwner, error, policy = {}) {
   const message = String(error?.message ?? error).slice(0, 4000);
-  if (job.attempts >= MAX_ATTEMPTS) {
+  const maxAttempts = policy.maxAttempts ?? MAX_ATTEMPTS;
+  if (job.attempts >= maxAttempts) {
     await pool.execute(
       `UPDATE outbox_jobs SET status = 'FAILED', locked_at = NULL, lock_owner = NULL, last_error = ?
         WHERE id = ? AND status = 'PROCESSING' AND lock_owner = ?`, [message, job.id, lockOwner],
     );
     return;
   }
+  const delaySeconds = policy.delaySeconds?.[job.attempts - 1];
   const delayMinutes = RETRY_DELAY_MINUTES[job.attempts - 1] ?? RETRY_DELAY_MINUTES.at(-1);
+  const availableAtSql = delaySeconds === undefined
+    ? 'DATE_ADD(CURRENT_TIMESTAMP(3), INTERVAL ? MINUTE)'
+    : 'DATE_ADD(CURRENT_TIMESTAMP(3), INTERVAL ? SECOND)';
   await pool.execute(
-    `UPDATE outbox_jobs SET status = 'PENDING', available_at = DATE_ADD(CURRENT_TIMESTAMP(3), INTERVAL ? MINUTE),
+    `UPDATE outbox_jobs SET status = 'PENDING', available_at = ${availableAtSql},
       locked_at = NULL, lock_owner = NULL, last_error = ?
       WHERE id = ? AND status = 'PROCESSING' AND lock_owner = ?`,
-    [delayMinutes, message, job.id, lockOwner],
+    [delaySeconds ?? delayMinutes, message, job.id, lockOwner],
   );
 }
 

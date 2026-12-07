@@ -157,12 +157,13 @@ test('AdmissionIntakeService: manual approval attributes reviewer and queues arc
     release() {},
     async execute(query, params) {
       calls.push({ query, params });
-      if (query.includes('FROM adm_students WHERE id = ? FOR UPDATE')) {
-        return [[{ id: 44, cnic: '3740512345671', phone_normalized: '923001234567', full_name: 'Candidate' }]];
+      if (query.includes('FROM adm_students s LEFT JOIN mkt_leads')) {
+        return [[{ id: 44, cnic: '3740512345671', lead_cnic: '3740512345671', phone_normalized: '923001234567', full_name: 'Candidate' }]];
       }
       if (query.includes('FROM adm_student_documents WHERE id = ? AND student_id = ? FOR UPDATE')) {
         return [[{ id: 12, doc_type: DOCUMENT_TYPES.FSC_MARKSHEET, verification_status: DOCUMENT_VERIFICATION_STATUS.MANUAL_REVIEW,
-          storage_state: 'ACTIVE_R2', storage_key: 'uploads/candidate/fsc.pdf', original_filename: 'fsc.pdf', file_mime: 'application/pdf' }]];
+          storage_state: 'ACTIVE_R2', storage_key: 'uploads/candidate/fsc.pdf', original_filename: 'fsc.pdf', file_mime: 'application/pdf',
+          extracted_data: JSON.stringify({ candidateName: 'Candidate', cnic: '3740512345671' }) }]];
       }
       if (query.includes('SELECT doc_type FROM adm_student_documents')) {
         return [[
@@ -170,6 +171,10 @@ test('AdmissionIntakeService: manual approval attributes reviewer and queues arc
           { doc_type: DOCUMENT_TYPES.FSC_MARKSHEET },
           { doc_type: DOCUMENT_TYPES.MATRIC_MARKSHEET },
         ]];
+      }
+      if (query.includes('SELECT id, verification_status, extracted_data FROM adm_student_documents')) {
+        return [[{ id: 11, verification_status: DOCUMENT_VERIFICATION_STATUS.MATCHED,
+          extracted_data: JSON.stringify({ cnic: '3740512345671', candidateName: 'Candidate' }) }]];
       }
       if (query.includes('SELECT id FROM adm_student_documents WHERE student_id = ? AND verification_status NOT IN')) return [[]];
       if (query.includes('SELECT overall_status, verified_at, verified_by')) return [[{ overall_status: 'VERIFIED', verified_at: new Date(), verified_by: 'staff-1' }]];
@@ -315,6 +320,56 @@ test('StorageService: handles local fallback, key generation and file deletion c
   );
 });
 
+test('AdmissionIntakeService: staff document upload stores, audits, and queues OCR atomically', async () => {
+  const originalUploadFile = StorageService.uploadFile;
+  const statements = [];
+  let committed = false;
+  let released = false;
+  const connection = {
+    async beginTransaction() {},
+    async commit() { committed = true; },
+    async rollback() { assert.fail('Valid staff upload must not roll back.'); },
+    release() { released = true; },
+    async execute(sql, params = []) {
+      statements.push({ sql, params });
+      if (sql.includes('SELECT id, full_name, overall_status FROM adm_students')) {
+        return [[{ id: 17, full_name: 'Test Student', overall_status: STUDENT_OVERALL_STATUS.VERIFIED }]];
+      }
+      if (sql.includes('INSERT INTO adm_student_documents')) return [{ insertId: 51 }];
+      if (sql.includes('INSERT INTO outbox_jobs')) return [{ insertId: 71 }];
+      return [{ affectedRows: 1 }];
+    },
+  };
+  const mockDb = { async getConnection() { return connection; } };
+
+  StorageService.uploadFile = async () => ({ storageProvider: 'R2', storageKey: 'uploads/student_17/fsc.pdf' });
+  try {
+    const result = await AdmissionIntakeService.uploadStaffDocuments({
+      studentId: 17,
+      actorId: 'staff-uuid',
+      files: [{
+        fieldname: DOCUMENT_TYPES.FSC_MARKSHEET,
+        originalname: 'fsc.pdf',
+        mimetype: 'application/pdf',
+        buffer: Buffer.from('%PDF-1.7 test'),
+        size: 13,
+      }],
+    }, mockDb);
+
+    assert.equal(result.studentId, 17);
+    assert.equal(result.documentsCount, 1);
+    assert.equal(result.documents[0].documentId, 51);
+    assert.equal(result.status, STUDENT_OVERALL_STATUS.UNDER_REVIEW);
+    assert.ok(committed);
+    assert.ok(released);
+    assert.ok(statements.some(({ sql, params }) => sql.includes('UPDATE adm_students') && params[0] === STUDENT_OVERALL_STATUS.UNDER_REVIEW));
+    assert.ok(statements.some(({ sql, params }) => sql.includes('INSERT INTO outbox_jobs') && params[1] === 'PROCESS_OCR_DOCUMENT' && JSON.parse(params[2]).documentId === 51));
+    assert.ok(statements.some(({ sql, params }) => sql.includes('INSERT INTO sys_audit_logs') && params[2] === 'STAFF_DOCUMENT_UPLOAD'));
+  } finally {
+    StorageService.uploadFile = originalUploadFile;
+  }
+});
+
 test('GeminiOcrService: normalizes extracted academic attributes properly', () => {
   const raw = {
     candidate_name: ' Muhammad Usman ',
@@ -418,6 +473,7 @@ test('VerificationDecisionService: fixture OCR never approves a candidate', asyn
         id: 50, full_name: 'Muhammad Usman', phone_normalized: '923001234567',
         fsc_obtained_marks: 940, overall_status: 'UNDER_REVIEW', attempt_count: 1,
       }]];
+      if (query.includes('WHERE student_id = ? AND doc_type = ?')) return [[{ id: 1 }]];
       updates.push({ query, params });
       return [[], undefined];
     },
@@ -450,6 +506,7 @@ test('VerificationDecisionService: Condition A (Verified Match) sets VERIFIED an
           attempt_count: 1,
         }]];
       }
+      if (query.includes('WHERE student_id = ? AND doc_type = ?')) return [[{ id: 1 }]];
       if (query.includes('verification_status IN')) {
         return [[
           { doc_type: 'FSC_MARKSHEET' },
@@ -501,6 +558,7 @@ test('VerificationDecisionService: Condition A leaves status as UNDER_REVIEW if 
           attempt_count: 1,
         }]];
       }
+      if (query.includes('WHERE student_id = ? AND doc_type = ?')) return [[{ id: 1 }]];
       if (query.includes('verification_status IN')) {
         // Only FSC is verified so far; Matric, CNIC, and Domicile are missing
         return [[{ doc_type: 'FSC_MARKSHEET' }]];
@@ -544,6 +602,7 @@ test('VerificationDecisionService: Condition B (Discrepancy Attempt 1) reissues 
           attempt_count: 1, // First attempt
         }]];
       }
+      if (query.includes('WHERE student_id = ? AND doc_type = ?')) return [[{ id: 1 }]];
       if (query.includes('INSERT INTO adm_intake_tokens')) {
         return [{ insertId: 77 }];
       }
@@ -588,6 +647,7 @@ test('VerificationDecisionService: Condition C (Discrepancy Attempt 3) escalates
           attempt_count: 3, // Max attempt reached
         }]];
       }
+      if (query.includes('WHERE student_id = ? AND doc_type = ?')) return [[{ id: 1 }]];
       return [[], undefined];
     },
   };
@@ -832,6 +892,21 @@ test('AdmissionIntakeService.searchGazetteForDocument: performs on-demand gazett
       return [[], undefined];
     },
     async execute(query, params) {
+      if (query.includes('FROM adm_students s')) {
+        return [[{
+          id: 1, cnic: '8220305855515', full_name: 'Sheikh Haseeb Ur Rehman',
+          father_name: 'Sheikh Abdul Hafeez', fsc_obtained_marks: 740,
+          overall_status: 'UNDER_REVIEW', attempt_count: 1,
+        }]];
+      }
+      if (query.includes('WHERE student_id = ? AND doc_type = ?')) return [[{ id: 4 }]];
+      if (query.includes('verification_status IN')) {
+        return [[
+          { doc_type: 'CNIC_FRONT', extracted_data: JSON.stringify({ candidateName: 'Sheikh Haseeb Ur Rehman', cnic: '8220305855515' }) },
+          { doc_type: 'FSC_MARKSHEET', extracted_data: JSON.stringify({ candidateName: 'Sheikh Haseeb Ur Rehman' }) },
+          { doc_type: 'MATRIC_MARKSHEET', extracted_data: JSON.stringify({ candidateName: 'Sheikh Haseeb Ur Rehman' }) },
+        ]];
+      }
       if (query.includes('FROM adm_board_sources')) {
         return [[
           {
@@ -873,6 +948,7 @@ test('AdmissionIntakeService.searchGazetteForDocument: performs on-demand gazett
     assert.equal(result.portalVerification.status, 'GAZETTE_VERIFIED');
     assert.equal(result.portalVerification.boardMarks, 740);
     assert.equal(result.portalVerification.isVerified, true);
+    assert.equal(result.decision.status, DOCUMENT_VERIFICATION_STATUS.MATCHED);
     assert.ok(updatedDocData);
     assert.equal(updatedDocData.status, 'GAZETTE_VERIFIED');
     assert.equal(updatedDocData.boardMarks, 740);
@@ -1132,6 +1208,7 @@ test('VerificationDecisionService: CNIC Front with mismatched CNIC number -> MAN
           cnic: '82203-0585551-5',
           lead_cnic: '82203-0585551-5',
           full_name: 'SHEIKH HASEEB UR REHMAN',
+          phone_normalized: '923001234567',
           overall_status: 'UNDER_REVIEW',
           attempt_count: 1,
         }]];
@@ -1157,12 +1234,12 @@ test('VerificationDecisionService: CNIC Front with mismatched CNIC number -> MAN
     connection: mockDb,
   });
 
-  assert.equal(decision.status, 'ESCALATED_MANUAL_REVIEW');
-  assert.equal(decision.overallStatus, STUDENT_OVERALL_STATUS.NEEDS_MANUAL_REVIEW);
-  assert.ok(decision.discrepancyReason.includes('does not match applicant declared CNIC'));
+  assert.equal(decision.status, 'DISCREPANCY_REISSUED');
+  assert.equal(decision.overallStatus, STUDENT_OVERALL_STATUS.DOCS_REQUESTED);
+  assert.match(decision.discrepancyReason, /CNIC number does not match the registration record/);
 });
 
-test('VerificationDecisionService: CNIC Front with mismatched name -> MANUAL_REVIEW with reason', async () => {
+test('VerificationDecisionService: exact declared CNIC match uses the card name as canonical, despite marketing name difference', async () => {
   const mockDb = {
     async execute(query, params) {
       if (query.includes('FROM adm_students s')) {
@@ -1196,9 +1273,8 @@ test('VerificationDecisionService: CNIC Front with mismatched name -> MANUAL_REV
     connection: mockDb,
   });
 
-  assert.equal(decision.status, 'ESCALATED_MANUAL_REVIEW');
-  assert.equal(decision.overallStatus, STUDENT_OVERALL_STATUS.NEEDS_MANUAL_REVIEW);
-  assert.ok(decision.discrepancyReason.includes('does not match marksheet name'));
+  assert.equal(decision.status, DOCUMENT_VERIFICATION_STATUS.MATCHED);
+  assert.notEqual(decision.overallStatus, STUDENT_OVERALL_STATUS.NEEDS_MANUAL_REVIEW);
 });
 
 test('VerificationDecisionService: Domicile matches marksheet name and updates student city in DB', async () => {
@@ -1268,10 +1344,12 @@ test('VerificationDecisionService: Domicile with mismatched name -> MANUAL_REVIE
           id: 17,
           cnic: '82203-0585551-5',
           full_name: 'SHEIKH HASEEB UR REHMAN',
+          phone_normalized: '923001234567',
           overall_status: 'UNDER_REVIEW',
           attempt_count: 1,
         }]];
       }
+      if (query.includes('WHERE student_id = ? AND doc_type = ?')) return [[{ id: 1 }]];
       if (query.includes('FROM adm_student_documents WHERE student_id = ? AND doc_type IN')) {
         return [[{
           doc_type: 'FSC_MARKSHEET',
@@ -1293,12 +1371,12 @@ test('VerificationDecisionService: Domicile with mismatched name -> MANUAL_REVIE
     connection: mockDb,
   });
 
-  assert.equal(decision.status, 'ESCALATED_MANUAL_REVIEW');
-  assert.equal(decision.overallStatus, STUDENT_OVERALL_STATUS.NEEDS_MANUAL_REVIEW);
-  assert.ok(decision.discrepancyReason.includes('does not match marksheet name'));
+  assert.equal(decision.status, 'DISCREPANCY_REISSUED');
+  assert.equal(decision.overallStatus, STUDENT_OVERALL_STATUS.DOCS_REQUESTED);
+  assert.match(decision.discrepancyReason, /conflicts with the verified CNIC name/);
 });
 
-test('AdmissionIntakeService.createCandidateFromLead: mints token and dispatches WhatsApp notice for all 4 mandatory documents', async () => {
+test('AdmissionIntakeService.createCandidateFromLead: requests the 3 required documents and leaves domicile optional', async () => {
   const executedQueries = [];
   const outboxJobs = [];
 
@@ -1351,7 +1429,7 @@ test('AdmissionIntakeService.createCandidateFromLead: mints token and dispatches
   assert.equal(res.studentId, 77);
   assert.equal(res.tokenId, 101);
 
-  // Check intake token was minted for all 4 mandatory documents
+  // Check intake token was minted for all required documents, excluding optional domicile.
   const tokenInsert = executedQueries.find((q) => q.query.includes('INSERT INTO adm_intake_tokens'));
   assert.ok(tokenInsert, 'Token was inserted');
   const allowedDocTypes = JSON.parse(tokenInsert.params[2]);
@@ -1359,21 +1437,20 @@ test('AdmissionIntakeService.createCandidateFromLead: mints token and dispatches
     DOCUMENT_TYPES.FSC_MARKSHEET,
     DOCUMENT_TYPES.MATRIC_MARKSHEET,
     DOCUMENT_TYPES.CNIC_FRONT,
-    DOCUMENT_TYPES.DOMICILE,
   ]);
 
-  // Check WhatsApp outreach job was queued with all 4 documents listed
+  // Check WhatsApp outreach job lists the 3 required documents.
   assert.equal(outboxJobs.length, 1);
   const jobPayload = JSON.parse(outboxJobs[0].params[2]);
   assert.equal(jobPayload.recipientPhone, '923001234567');
   assert.ok(jobPayload.messageText.includes('FSc / HSSC Intermediate Marksheet'));
   assert.ok(jobPayload.messageText.includes('Matric / SSC Marksheet'));
   assert.ok(jobPayload.messageText.includes('CNIC / B-Form (Front Side)'));
-  assert.ok(jobPayload.messageText.includes('State Domicile Certificate'));
+  assert.ok(!jobPayload.messageText.includes('State Domicile Certificate'));
   assert.ok(jobPayload.messageText.includes('Admissions Document Upload Request'));
 });
 
-test('AdmissionIntakeService.autoDispatchMissingDocumentLinks: batch request missing sends token and notice strictly for missing documents', async () => {
+test('AdmissionIntakeService.autoDispatchMissingDocumentLinks: does not request optional domicile when required documents are verified', async () => {
   const executedQueries = [];
   const outboxJobs = [];
 
@@ -1397,7 +1474,7 @@ test('AdmissionIntakeService.autoDispatchMissingDocumentLinks: batch request mis
     async query(query, params) {
       executedQueries.push({ query, params });
       if (query.includes('FROM adm_student_documents')) {
-        // Candidate 101 has uploaded FSC, Matric, and CNIC Front, but NOT Domicile!
+        // Candidate 101 has all 3 required documents; domicile is optional.
         return [[
           { student_id: 101, doc_type: 'FSC_MARKSHEET', verification_status: 'MATCHED' },
           { student_id: 101, doc_type: 'MATRIC_MARKSHEET', verification_status: 'PORTAL_VERIFIED' },
@@ -1413,29 +1490,15 @@ test('AdmissionIntakeService.autoDispatchMissingDocumentLinks: batch request mis
     mockDb
   );
 
-  assert.equal(dispatchResult.dispatched, 1);
+  assert.equal(dispatchResult.dispatched, 0);
   assert.equal(dispatchResult.details.length, 1);
   assert.equal(dispatchResult.details[0].studentId, 101);
-  // Specifically ONLY Domicile should be requested!
-  assert.deepEqual(dispatchResult.details[0].missingDocs, [DOCUMENT_TYPES.DOMICILE]);
-
-  // Check token was minted ONLY for DOMICILE
-  const tokenInsert = executedQueries.find((q) => q.query.includes('INSERT INTO adm_intake_tokens'));
-  assert.ok(tokenInsert, 'Token insert executed');
-  const tokenAllowedDocs = JSON.parse(tokenInsert.params[2]);
-  assert.deepEqual(tokenAllowedDocs, [DOCUMENT_TYPES.DOMICILE]);
-
-  // Check WhatsApp outreach message requests strictly the missing State Domicile Certificate
-  assert.equal(outboxJobs.length, 1);
-  const outboxPayload = JSON.parse(outboxJobs[0].params[2]);
-  assert.equal(outboxPayload.recipientPhone, '923009876543');
-  assert.ok(outboxPayload.messageText.includes('State Domicile Certificate'));
-  assert.ok(!outboxPayload.messageText.includes('FSc / HSSC Intermediate Marksheet'));
-  assert.ok(!outboxPayload.messageText.includes('Matric / SSC Marksheet'));
-  assert.ok(outboxPayload.messageText.includes('Missing Document Upload Request'));
+  assert.equal(dispatchResult.details[0].status, 'SKIPPED_ALREADY_VERIFIED');
+  assert.equal(outboxJobs.length, 0);
+  assert.equal(executedQueries.some((q) => q.query.includes('INSERT INTO adm_intake_tokens')), false);
 });
 
-test('AdmissionIntakeService.autoDispatchMissingDocumentLinks: skips candidates with all 4 mandatory documents verified', async () => {
+test('AdmissionIntakeService.autoDispatchMissingDocumentLinks: skips candidates with all 3 mandatory documents verified', async () => {
   const executedQueries = [];
   const outboxJobs = [];
 
@@ -1456,7 +1519,7 @@ test('AdmissionIntakeService.autoDispatchMissingDocumentLinks: skips candidates 
     async query(query, params) {
       executedQueries.push({ query, params });
       if (query.includes('FROM adm_student_documents')) {
-        // Candidate 202 has all 4 mandatory documents verified!
+        // Candidate 202 has all 3 mandatory documents verified.
         return [[
           { student_id: 202, doc_type: 'FSC_MARKSHEET', verification_status: 'MATCHED' },
           { student_id: 202, doc_type: 'MATRIC_MARKSHEET', verification_status: 'PORTAL_VERIFIED' },

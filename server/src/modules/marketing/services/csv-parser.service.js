@@ -1,6 +1,7 @@
 import { parse } from 'csv-parse';
 import { Readable } from 'node:stream';
 import { pool } from '../../../core/db/pool.js';
+import { normalizePakistaniCnic } from '../../../core/validation/cnic.js';
 
 /**
  * Normalizes phone numbers to standard E.164 without '+' sign.
@@ -88,6 +89,7 @@ export async function parseAndPreviewLeads(inputSource, { previewLimit = 10, dbC
 
   let totalRows = 0;
   let invalidPhoneCount = 0;
+  let invalidCnicCount = 0;
   let duplicateCount = 0;
   const seenInFile = new Set();
   const validLeads = [];
@@ -101,6 +103,7 @@ export async function parseAndPreviewLeads(inputSource, { previewLimit = 10, dbC
     const rawDegree = record.priorDegree || '';
     const rawFather = record.fatherName || '';
     const rawCnic = record.cnic ? String(record.cnic).trim() : '';
+    const normalizedCnic = rawCnic ? normalizePakistaniCnic(rawCnic) : null;
     const rawEmail = record.email ? String(record.email).trim() : '';
     const rawProgram = record.eligibleFor ? String(record.eligibleFor).trim() : '';
     
@@ -121,6 +124,27 @@ export async function parseAndPreviewLeads(inputSource, { previewLimit = 10, dbC
 
     const normalizedPhone = normalizePhoneNumber(rawPhone);
 
+    if (rawCnic && !normalizedCnic) {
+      invalidCnicCount++;
+      if (previewRows.length < previewLimit) {
+        previewRows.push({
+          fullName: rawName,
+          fatherName: rawFather || null,
+          phoneRaw: rawPhone,
+          phoneNormalized: normalizedPhone,
+          cnic: rawCnic,
+          email: rawEmail || null,
+          city: rawCity,
+          priorDegree: rawDegree,
+          fscMarks: parsedMarks,
+          hasMaths: parsedMaths,
+          eligibleFor: rawProgram || null,
+          status: 'INVALID_CNIC',
+        });
+      }
+      continue;
+    }
+
     if (!normalizedPhone) {
       invalidPhoneCount++;
       if (previewRows.length < previewLimit) {
@@ -129,7 +153,7 @@ export async function parseAndPreviewLeads(inputSource, { previewLimit = 10, dbC
           fatherName: rawFather || null,
           phoneRaw: rawPhone,
           phoneNormalized: null,
-          cnic: rawCnic || null,
+          cnic: normalizedCnic || null,
           email: rawEmail || null,
           city: rawCity,
           priorDegree: rawDegree,
@@ -150,7 +174,7 @@ export async function parseAndPreviewLeads(inputSource, { previewLimit = 10, dbC
           fatherName: rawFather || null,
           phoneRaw: rawPhone,
           phoneNormalized: normalizedPhone,
-          cnic: rawCnic || null,
+          cnic: normalizedCnic || null,
           email: rawEmail || null,
           city: rawCity,
           priorDegree: rawDegree,
@@ -169,14 +193,14 @@ export async function parseAndPreviewLeads(inputSource, { previewLimit = 10, dbC
       fatherName: rawFather || null,
       phoneRaw: rawPhone,
       phoneNormalized: normalizedPhone,
-      cnic: rawCnic || null,
+      cnic: normalizedCnic || null,
       email: rawEmail || null,
       city: rawCity,
       priorDegree: rawDegree,
       fscMarks: parsedMarks,
       hasMaths: parsedMaths,
       eligibleFor: rawProgram || null,
-      status: 'VALID',
+      status: normalizedCnic ? 'VALID' : 'AWAITING_CNIC',
     };
 
     validLeads.push(leadItem);
@@ -228,13 +252,14 @@ export async function parseAndPreviewLeads(inputSource, { previewLimit = 10, dbC
     }
   }
 
-  const trulyValid = validLeads.filter((l) => l.status === 'VALID');
+  const trulyValid = validLeads.filter((l) => ['VALID', 'AWAITING_CNIC'].includes(l.status));
 
   return {
     totalRows,
     validCount: trulyValid.length,
     duplicateCount,
     invalidPhoneCount,
+    invalidCnicCount,
     previewRows,
     validLeads: trulyValid,
   };

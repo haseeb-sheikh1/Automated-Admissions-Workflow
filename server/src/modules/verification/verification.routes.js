@@ -134,6 +134,14 @@ verificationRoutes.get(
   StaffVerificationController.getStudentDossier
 );
 
+verificationRoutes.post(
+  '/students/:studentId/documents/upload',
+  authenticate,
+  requirePermission(VERIFICATION_PERMISSIONS.DOCUMENTS_REVIEW),
+  documentUpload.fields(Object.values(DOCUMENT_TYPES).map((name) => ({ name, maxCount: 1 }))),
+  StaffVerificationController.uploadStudentDocuments
+);
+
 verificationRoutes.get(
   '/students/:studentId/documents/:documentId/file',
   authenticate,

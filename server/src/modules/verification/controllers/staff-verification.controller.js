@@ -161,6 +161,24 @@ export class StaffVerificationController {
     }
   }
 
+  static async uploadStudentDocuments(req, res, next) {
+    try {
+      const studentId = Number(req.params.studentId);
+      if (!Number.isSafeInteger(studentId) || studentId < 1) {
+        throw new AppError(400, 'INVALID_STUDENT_REFERENCE', 'The student reference is invalid.');
+      }
+      const files = Object.values(req.files || {}).flat();
+      const result = await AdmissionIntakeService.uploadStaffDocuments({
+        studentId,
+        actorId: req.auth?.userId || null,
+        files,
+      });
+      res.status(201).json({ status: 'success', data: result });
+    } catch (err) {
+      next(err);
+    }
+  }
+
   /**
    * Update student phone number
    */

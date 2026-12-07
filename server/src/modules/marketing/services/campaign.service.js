@@ -6,6 +6,7 @@ import { EVENT_TYPES } from '../../../contracts/event-types.js';
 import { CAMPAIGN_STATUS, CONVERSATION_STATE } from '../marketing.constants.js';
 import { AppError } from '../../../core/errors/app-error.js';
 import { normalizePhoneNumber } from './csv-parser.service.js';
+import { normalizePakistaniCnic } from '../../../core/validation/cnic.js';
 
 export class CampaignService {
   /**
@@ -119,6 +120,10 @@ export class CampaignService {
         const batch = leads.slice(i, i + batchSize);
         const values = [];
         const placeholders = batch.map((lead) => {
+          const normalizedCnic = lead.cnic ? normalizePakistaniCnic(lead.cnic) : null;
+          if (lead.cnic && !normalizedCnic) {
+            throw new AppError(400, 'INVALID_CNIC', `Lead ${lead.phoneNormalized || lead.phoneRaw || ''} has an invalid CNIC. Enter exactly 13 digits.`);
+          }
           const isEligible = lead.fscMarks && (Number(lead.fscMarks) >= 550 || Number(lead.fscMarks) >= 50) && lead.hasMaths !== false;
           values.push(
             campaignId,
@@ -126,7 +131,7 @@ export class CampaignService {
             lead.fatherName || null,
             lead.phoneRaw,
             lead.phoneNormalized,
-            lead.cnic || null,
+            normalizedCnic,
             lead.email || null,
             lead.city || null,
             lead.priorDegree || null,
@@ -150,7 +155,7 @@ export class CampaignService {
         // Auto-provision candidates into adm_students for eligible leads
         for (const lead of batch) {
           const isEligible = lead.fscMarks && (Number(lead.fscMarks) >= 550 || Number(lead.fscMarks) >= 50) && lead.hasMaths !== false;
-          if (isEligible && lead.phoneNormalized) {
+          if (isEligible && lead.phoneNormalized && normalizePakistaniCnic(lead.cnic)) {
             try {
               let linkedLeadId = null;
               try {
@@ -169,16 +174,28 @@ export class CampaignService {
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'DOCS_REQUESTED')
                  ON DUPLICATE KEY UPDATE
                    lead_id = COALESCE(VALUES(lead_id), lead_id),
-                   full_name = VALUES(full_name),
-                   father_name = COALESCE(VALUES(father_name), father_name),
-                   cnic = COALESCE(VALUES(cnic), cnic),
+                   full_name = IF(EXISTS(
+                     SELECT 1 FROM adm_student_documents d
+                      WHERE d.student_id = adm_students.id AND d.doc_type = 'CNIC_FRONT'
+                        AND d.verification_status IN ('MATCHED', 'PORTAL_VERIFIED')
+                   ), full_name, VALUES(full_name)),
+                   father_name = IF(EXISTS(
+                     SELECT 1 FROM adm_student_documents d
+                      WHERE d.student_id = adm_students.id AND d.doc_type = 'CNIC_FRONT'
+                        AND d.verification_status IN ('MATCHED', 'PORTAL_VERIFIED')
+                   ), father_name, COALESCE(VALUES(father_name), father_name)),
+                   cnic = IF(EXISTS(
+                     SELECT 1 FROM adm_student_documents d
+                      WHERE d.student_id = adm_students.id AND d.doc_type = 'CNIC_FRONT'
+                        AND d.verification_status IN ('MATCHED', 'PORTAL_VERIFIED')
+                   ), cnic, COALESCE(VALUES(cnic), cnic)),
                    fsc_obtained_marks = COALESCE(VALUES(fsc_obtained_marks), fsc_obtained_marks)`,
                 [
                   linkedLeadId,
                   lead.fullName,
                   lead.fatherName || null,
                   lead.phoneNormalized,
-                  lead.cnic || null,
+                  normalizePakistaniCnic(lead.cnic),
                   lead.email || null,
                   lead.city || null,
                   lead.priorDegree || null,
@@ -371,6 +388,21 @@ export class CampaignService {
       }
       const cur = existing[0];
 
+      const submittedCnic = updates.cnic === undefined
+        ? cur.cnic
+        : (updates.cnic === null || updates.cnic === '' ? null : normalizePakistaniCnic(updates.cnic));
+      if (updates.cnic !== undefined && updates.cnic !== null && updates.cnic !== '' && !submittedCnic) {
+        throw new AppError(400, 'INVALID_CNIC', 'Enter a valid 13-digit CNIC or Form-B number.');
+      }
+      const resultingEligibility = updates.eligibilityStatus ?? cur.eligibility_status;
+      const resultingConversationState = updates.conversationState ?? cur.conversation_state;
+      if ((resultingEligibility === 'ELIGIBLE' || resultingConversationState === 'QUALIFIED') && !submittedCnic) {
+        throw new AppError(400, 'CNIC_REQUIRED', 'A valid CNIC or Form-B number is required before qualifying this lead.');
+      }
+      if ((cur.eligibility_status === 'ELIGIBLE' || cur.conversation_state === 'QUALIFIED') && updates.cnic === null) {
+        throw new AppError(400, 'CNIC_REQUIRED', 'A qualified lead cannot have its CNIC cleared.');
+      }
+
       const fields = [];
       const values = [];
 
@@ -392,7 +424,7 @@ export class CampaignService {
       }
       if (updates.cnic !== undefined) {
         fields.push('cnic = ?');
-        values.push(updates.cnic || null);
+        values.push(submittedCnic);
       }
       if (updates.email !== undefined) {
         fields.push('email = ?');
@@ -442,13 +474,17 @@ export class CampaignService {
       // Sync with adm_students if student record exists
       const normPhone = updates.phone ? normalizePhoneNumber(updates.phone) : cur.phone_normalized;
       const [studentRows] = await connection.query(
-        `SELECT id FROM adm_students WHERE lead_id = ? OR phone_normalized = ? LIMIT 1`,
+        `SELECT s.id,
+                EXISTS(SELECT 1 FROM adm_student_documents d
+                        WHERE d.student_id = s.id AND d.doc_type = 'CNIC_FRONT'
+                          AND d.verification_status IN ('MATCHED', 'PORTAL_VERIFIED')) AS cnic_verified
+           FROM adm_students s WHERE s.lead_id = ? OR s.phone_normalized = ? LIMIT 1`,
         [Number(leadId), cur.phone_normalized]
       );
 
       const resolvedFullName = updates.fullName !== undefined ? updates.fullName : cur.full_name;
       const resolvedFatherName = updates.fatherName !== undefined ? updates.fatherName : cur.father_name;
-      const resolvedCnic = updates.cnic !== undefined ? updates.cnic : cur.cnic;
+      const resolvedCnic = submittedCnic;
       const resolvedEmail = updates.email !== undefined ? updates.email : cur.email;
       const resolvedCity = updates.city !== undefined ? updates.city : cur.city;
       const resolvedPriorDegree = updates.priorDegree !== undefined ? updates.priorDegree : cur.prior_degree;
@@ -456,30 +492,33 @@ export class CampaignService {
       const resolvedEligibleFor = updates.eligibleFor !== undefined ? updates.eligibleFor : cur.eligible_for;
 
       if (studentRows.length > 0) {
+        const identityIsVerified = Boolean(studentRows[0].cnic_verified);
+        const studentSets = [];
+        const studentParams = [];
+        if (!identityIsVerified) {
+          studentSets.push('full_name = ?', 'father_name = COALESCE(?, father_name)', 'cnic = COALESCE(?, cnic)');
+          studentParams.push(resolvedFullName, resolvedFatherName, resolvedCnic);
+        }
+        studentSets.push(
+          'phone_normalized = ?',
+          'email = COALESCE(?, email)',
+          'city = COALESCE(?, city)',
+          'prior_degree = COALESCE(?, prior_degree)',
+          'eligible_for = COALESCE(?, eligible_for)',
+          'fsc_obtained_marks = COALESCE(?, fsc_obtained_marks)'
+        );
+        studentParams.push(
+          normPhone,
+          resolvedEmail,
+          resolvedCity,
+          resolvedPriorDegree,
+          resolvedEligibleFor,
+          resolvedFscMarks,
+          studentRows[0].id
+        );
         await connection.query(
-          `UPDATE adm_students
-           SET full_name = ?,
-               father_name = COALESCE(?, father_name),
-               phone_normalized = ?,
-               cnic = COALESCE(?, cnic),
-               email = COALESCE(?, email),
-               city = COALESCE(?, city),
-               prior_degree = COALESCE(?, prior_degree),
-               eligible_for = COALESCE(?, eligible_for),
-               fsc_obtained_marks = COALESCE(?, fsc_obtained_marks)
-           WHERE id = ?`,
-          [
-            resolvedFullName,
-            resolvedFatherName,
-            normPhone,
-            resolvedCnic,
-            resolvedEmail,
-            resolvedCity,
-            resolvedPriorDegree,
-            resolvedEligibleFor,
-            resolvedFscMarks,
-            studentRows[0].id,
-          ]
+          `UPDATE adm_students SET ${studentSets.join(', ')} WHERE id = ?`,
+          studentParams
         );
       } else if (
         (updates.conversationState === 'QUALIFIED' || updates.eligibilityStatus === 'ELIGIBLE') &&

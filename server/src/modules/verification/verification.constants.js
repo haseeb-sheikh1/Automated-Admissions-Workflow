@@ -12,14 +12,13 @@ export const MANDATORY_ADMISSION_DOCUMENTS = Object.freeze([
   DOCUMENT_TYPES.FSC_MARKSHEET,
   DOCUMENT_TYPES.MATRIC_MARKSHEET,
   DOCUMENT_TYPES.CNIC_FRONT,
-  DOCUMENT_TYPES.DOMICILE,
 ]);
 
 export const ALL_ADMISSION_DOCUMENT_TYPES = Object.freeze([
   { id: DOCUMENT_TYPES.FSC_MARKSHEET, label: 'FSc / HSSC Marksheet', mandatory: true },
   { id: DOCUMENT_TYPES.MATRIC_MARKSHEET, label: 'Matric / SSC Marksheet', mandatory: true },
   { id: DOCUMENT_TYPES.CNIC_FRONT, label: 'CNIC / B-Form Front', mandatory: true },
-  { id: DOCUMENT_TYPES.DOMICILE, label: 'Domicile Certificate', mandatory: true },
+  { id: DOCUMENT_TYPES.DOMICILE, label: 'Domicile Certificate', mandatory: false },
   { id: DOCUMENT_TYPES.CNIC_BACK, label: 'CNIC Back', mandatory: false },
 ]);
 

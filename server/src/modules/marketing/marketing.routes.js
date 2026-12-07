@@ -134,8 +134,10 @@ const webhookLimiter = rateLimit({
 
 function verifyWebhookSecret(req, res, next) {
   const secret = process.env.WHATSAPP_WEBHOOK_SECRET;
-  if (!secret) return next();
-  const provided = req.headers['x-webhook-secret'] || req.query.secret;
+  if (!secret) {
+    return res.status(503).json({ error: { code: 'WEBHOOK_NOT_CONFIGURED', message: 'WhatsApp webhook secret is not configured.' } });
+  }
+  const provided = req.headers['x-webhook-secret'];
   if (provided !== secret) {
     return res.status(401).json({ error: { code: 'UNAUTHORIZED', message: 'Invalid or missing webhook secret.' } });
   }
@@ -148,6 +150,14 @@ marketingRoutes.post(
   webhookLimiter,
   verifyWebhookSecret,
   CampaignController.handleIncomingMessage
+);
+
+// Staff simulator path. It persists the test conversation but never sends a live WhatsApp reply.
+marketingRoutes.post(
+  '/simulate/incoming-message',
+  authenticate,
+  requirePermission(MARKETING_PERMISSIONS.CAMPAIGNS_MANAGE),
+  CampaignController.simulateIncomingMessage
 );
 
 // Staff-accessible WhatsApp session health status check

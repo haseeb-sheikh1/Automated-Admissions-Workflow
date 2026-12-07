@@ -113,6 +113,39 @@ export class IdentityMatcherService {
   }
 
   /**
+   * Conservative comparison for admission identity fields. Exact normalized
+   * names and strong same-token-count variants can pass automatically. Short
+   * names, token subsets, and borderline fuzzy matches require staff review.
+   */
+  static compareIdentityNames(nameA, nameB) {
+    const normalize = (value) => this.cleanName(value)
+      .replace(/[-_]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const normalizedA = normalize(nameA);
+    const normalizedB = normalize(nameB);
+
+    if (!normalizedA || !normalizedB) {
+      return { outcome: 'REVIEW', similarity: 0, reason: 'Name missing on one or both records' };
+    }
+    if (normalizedA === normalizedB) {
+      return { outcome: 'MATCH', similarity: 100, reason: 'Exact normalized name match' };
+    }
+
+    const comparison = this.compareNames(nameA, nameB);
+    const tokensA = normalizedA.split(' ').filter(Boolean);
+    const tokensB = normalizedB.split(' ').filter(Boolean);
+    const sameTokenCount = tokensA.length === tokensB.length;
+    if (comparison.similarity >= 90 && sameTokenCount && !comparison.reason.startsWith('Given name matches')) {
+      return { outcome: 'MATCH', ...comparison };
+    }
+    if (comparison.similarity >= 75 || comparison.reason.startsWith('Given name matches')) {
+      return { outcome: 'REVIEW', ...comparison };
+    }
+    return { outcome: 'MISMATCH', ...comparison };
+  }
+
+  /**
    * Run comprehensive cross-document identity verification on a student dossier
    * @param {Object} params
    * @param {Object} params.student

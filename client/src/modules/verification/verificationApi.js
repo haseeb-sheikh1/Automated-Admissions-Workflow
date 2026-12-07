@@ -49,6 +49,15 @@ export const verificationApi = {
     return res.data;
   },
 
+  /** Staff: upload documents directly to the existing OCR and verification workflow. */
+  async uploadStudentDocuments(studentId, formData) {
+    const res = await apiRequest(`/verification/students/${studentId}/documents/upload`, {
+      method: 'POST',
+      body: formData,
+    }, true);
+    return res.data;
+  },
+
   /**
    * Staff: Update student phone number
    */

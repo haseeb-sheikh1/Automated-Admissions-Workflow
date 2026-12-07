@@ -11,6 +11,7 @@ import {
 } from '../verification.constants.js';
 import { config } from '../../../core/config/env.js';
 import { IdentityMatcherService } from './identity-matcher.service.js';
+import { maskPakistaniCnic, normalizePakistaniCnic } from '../../../core/validation/cnic.js';
 import {
   buildPortalUrl,
   formatDiscrepancyMessage,
@@ -44,7 +45,7 @@ export function formatProperName(name) {
 /**
  * Resolves the official legal full name and father's full name from verified documents.
  * Priority: CNIC_FRONT > FSC_MARKSHEET > MATRIC_MARKSHEET > DOMICILE / gazette.
- * When multiple documents are verified, the longest legal name is preferred.
+ * A verified CNIC is the legal-name authority; document length is only a tie-breaker.
  *
  * @param {Object} params
  * @param {Array} [params.verifiedDocs=[]]
@@ -122,15 +123,9 @@ export function resolveBestVerifiedNames({ verifiedDocs = [], currentExtracted =
     addFather(currentPortal.fatherName || currentPortal.father_name, 2);
   }
 
-  candidateNames.sort((a, b) => {
-    if (b.len !== a.len) return b.len - a.len;
-    return a.priority - b.priority;
-  });
+  candidateNames.sort((a, b) => a.priority - b.priority || b.len - a.len);
 
-  fatherNames.sort((a, b) => {
-    if (b.len !== a.len) return b.len - a.len;
-    return a.priority - b.priority;
-  });
+  fatherNames.sort((a, b) => a.priority - b.priority || b.len - a.len);
 
   const bestFullName = candidateNames[0]?.name ? formatProperName(candidateNames[0].name) : null;
   const bestFatherName = fatherNames[0]?.name ? formatProperName(fatherNames[0].name) : null;
@@ -180,41 +175,10 @@ export class VerificationDecisionService {
     const student = students[0];
     const attemptCount = student.attempt_count || 1;
 
-    // Fetch candidate's marksheet documents to cross-reference legal names on transcripts
-    let candidateTargetNames = [];
-    try {
-      const [marksheetDocs] = await connection.execute(
-        `SELECT doc_type, extracted_data
-           FROM adm_student_documents
-          WHERE student_id = ? AND doc_type IN ('FSC_MARKSHEET', 'MATRIC_MARKSHEET')`,
-        [studentId]
-      );
-      if (Array.isArray(marksheetDocs)) {
-        for (const mDoc of marksheetDocs) {
-          const ext = typeof mDoc.extracted_data === 'string'
-            ? JSON.parse(mDoc.extracted_data)
-            : (mDoc.extracted_data || {});
-          if (ext?.candidateName && String(ext.candidateName).trim()) {
-            candidateTargetNames.push(String(ext.candidateName).trim());
-          }
-        }
-      }
-    } catch {
-      // Mock db in unit tests might not match this query
-    }
-
-    if (student.full_name && String(student.full_name).trim()) {
-      candidateTargetNames.push(String(student.full_name).trim());
-    }
-    if (student.lead_name && String(student.lead_name).trim()) {
-      candidateTargetNames.push(String(student.lead_name).trim());
-    }
-    candidateTargetNames = [...new Set(candidateTargetNames.filter(Boolean))];
-
     // =========================================================================
     // BRANCH A: CNIC FRONT / CNIC BACK IDENTITY VERIFICATION
     // =========================================================================
-    if (docType === DOCUMENT_TYPES.CNIC_FRONT || docType === DOCUMENT_TYPES.CNIC_BACK) {
+    if (docType === DOCUMENT_TYPES.CNIC_FRONT) {
       if (extractedOcr?.isMock || extractedOcr?.source === 'MOCK') {
         if (process.env.NODE_ENV !== 'test' && process.env.NODE_ENV === 'production') {
           return this._handleManualReviewEscalation({
@@ -227,64 +191,55 @@ export class VerificationDecisionService {
       }
 
       const declaredCnicRaw = student.lead_cnic || student.cnic || '';
-      const declaredCnicDigits = declaredCnicRaw.replace(/\D/g, '');
-      const extractedCnicDigits = String(extractedOcr?.cnic || '').replace(/\D/g, '');
+      const declaredCnicDigits = normalizePakistaniCnic(declaredCnicRaw);
+      const extractedCnicDigits = normalizePakistaniCnic(extractedOcr?.cnic);
       const cnicName = String(extractedOcr?.candidateName || '').trim();
 
-      if (!cnicName) {
+      if (!declaredCnicDigits) {
         return await this._handleManualReviewEscalation({
           documentId,
           student,
-          discrepancyReason: 'Could not legibly extract candidate name from the CNIC front image.',
+          discrepancyReason: 'The declared marketing CNIC is missing or invalid. Correct the lead record before verifying this card.',
           connection,
         });
       }
 
-      // 1. Match extracted CNIC against declared marketing CNIC
-      const cnicMatches = declaredCnicDigits.length >= 13 && extractedCnicDigits.length >= 13
-        ? declaredCnicDigits === extractedCnicDigits
-        : Boolean(
-            declaredCnicDigits &&
-            extractedCnicDigits &&
-            (declaredCnicDigits.includes(extractedCnicDigits) || extractedCnicDigits.includes(declaredCnicDigits))
-          );
-
-      if (!cnicMatches) {
-        const reason = !extractedCnicDigits
-          ? 'CNIC number could not be legibly extracted from the identity document.'
-          : !declaredCnicDigits
-            ? 'No declared CNIC found in student marketing record to verify against.'
-            : `CNIC number on document (${extractedOcr?.cnic || extractedCnicDigits}) does not match applicant declared CNIC (${declaredCnicRaw}).`;
-
-        return await this._handleManualReviewEscalation({
+      if (!extractedCnicDigits) {
+        return this._handleAttemptDiscrepancy({
           documentId,
           student,
+          docType,
+          attemptCount,
+          discrepancyReason: 'The uploaded CNIC number could not be read as exactly 13 digits. Please upload a clear image of the correct card.',
+          connection,
+        });
+      }
+
+      if (declaredCnicDigits !== extractedCnicDigits) {
+        const reason = `The CNIC number does not match the registration record (record: ${maskPakistaniCnic(declaredCnicDigits)}, uploaded card: ${maskPakistaniCnic(extractedCnicDigits)}). Please upload the card for the CNIC recorded during registration.`;
+        return this._handleAttemptDiscrepancy({
+          documentId,
+          student,
+          docType,
+          attemptCount,
           discrepancyReason: reason,
           connection,
         });
       }
 
-      // 2. Match name against candidate's marksheet names and declared name
-      let nameMatched = false;
-      for (const targetName of candidateTargetNames) {
-        const comp = IdentityMatcherService.compareNames(cnicName, targetName);
-        if (comp.isMatch) {
-          nameMatched = true;
-          break;
-        }
-      }
-
-      if (!nameMatched) {
-        const targetDesc = candidateTargetNames[0] || student.full_name || 'marksheet transcript';
-        return await this._handleManualReviewEscalation({
+      if (!cnicName || cnicName.length < 2) {
+        return this._handleAttemptDiscrepancy({
           documentId,
           student,
-          discrepancyReason: `Name on CNIC document (${cnicName}) does not match marksheet name (${targetDesc}).`,
+          docType,
+          attemptCount,
+          discrepancyReason: 'The CNIC number matches, but the cardholder name could not be read. Please upload a clear image of the card front.',
           connection,
         });
       }
 
-      // Both CNIC number and candidate name match! Officially verify CNIC.
+      // The exact number match establishes this card as the identity anchor.
+      // Its extracted name becomes the canonical admissions name.
       return await this._handleVerifiedMatch({
         documentId,
         student,
@@ -292,6 +247,41 @@ export class VerificationDecisionService {
         extractedOcr,
         connection,
       });
+    }
+
+    // Every other identity-bearing document waits for the verified CNIC anchor.
+    const [verifiedCnicRows] = await connection.execute(
+      `SELECT id, extracted_data FROM adm_student_documents
+        WHERE student_id = ? AND doc_type = ? AND verification_status IN (?, ?)
+        ORDER BY id DESC LIMIT 1`,
+      [studentId, DOCUMENT_TYPES.CNIC_FRONT, DOCUMENT_VERIFICATION_STATUS.MATCHED, DOCUMENT_VERIFICATION_STATUS.PORTAL_VERIFIED]
+    );
+    if (!verifiedCnicRows.length) {
+      await connection.execute(
+        `UPDATE adm_student_documents SET verification_status = ? WHERE id = ? AND student_id = ?`,
+        [DOCUMENT_VERIFICATION_STATUS.PENDING, documentId, studentId]
+      );
+      await connection.execute(
+        `UPDATE adm_students SET overall_status = ?, verified_at = NULL, verified_by = NULL WHERE id = ?`,
+        [STUDENT_OVERALL_STATUS.UNDER_REVIEW, studentId]
+      );
+      return { status: 'AWAITING_VERIFIED_CNIC', overallStatus: STUDENT_OVERALL_STATUS.UNDER_REVIEW };
+    }
+
+    if (docType === DOCUMENT_TYPES.CNIC_BACK) {
+      const backCnic = normalizePakistaniCnic(extractedOcr?.cnic);
+      const verifiedCnic = normalizePakistaniCnic(student.cnic);
+      if (!backCnic || !verifiedCnic || backCnic !== verifiedCnic) {
+        return this._handleAttemptDiscrepancy({
+          documentId,
+          student,
+          docType,
+          attemptCount,
+          discrepancyReason: `The CNIC back number does not match the verified CNIC (verified: ${maskPakistaniCnic(verifiedCnic)}, uploaded back: ${maskPakistaniCnic(backCnic)}). Please upload the matching card back.`,
+          connection,
+        });
+      }
+      return this._handleVerifiedMatch({ documentId, student, docType, extractedOcr, connection });
     }
 
     // =========================================================================
@@ -313,32 +303,56 @@ export class VerificationDecisionService {
       const extractedCity = String(extractedOcr?.city || extractedOcr?.district || extractedOcr?.tehsil || '').trim();
 
       if (!domicileName) {
-        return await this._handleManualReviewEscalation({
+        return this._handleAttemptDiscrepancy({
           documentId,
           student,
-          discrepancyReason: 'Could not legibly extract candidate name from the domicile certificate.',
+          docType,
+          attemptCount,
+          discrepancyReason: 'Could not read the candidate name from the domicile document. Please upload a clear image.',
           connection,
         });
       }
 
-      // 1. Match name against candidate's marksheet names and declared applicant name
-      let nameMatched = false;
-      for (const targetName of candidateTargetNames) {
-        const comp = IdentityMatcherService.compareNames(domicileName, targetName);
-        if (comp.isMatch) {
-          nameMatched = true;
-          break;
+      const domicileNameMatch = IdentityMatcherService.compareIdentityNames(domicileName, student.full_name);
+      if (domicileNameMatch.outcome === 'REVIEW') {
+        return this._handleManualReviewEscalation({
+          documentId,
+          student,
+          discrepancyReason: `The domicile name (${domicileName}) is not a clear automatic match to the verified CNIC name (${student.full_name}). Staff review is required.`,
+          connection,
+        });
+      }
+      if (domicileNameMatch.outcome === 'MISMATCH') {
+        return this._handleAttemptDiscrepancy({
+          documentId,
+          student,
+          docType,
+          attemptCount,
+          discrepancyReason: `The name on the domicile document (${domicileName}) conflicts with the verified CNIC name (${student.full_name}). Please upload the correct domicile document.`,
+          connection,
+        });
+      }
+
+      if (extractedOcr?.fatherName && student.father_name) {
+        const fatherMatch = IdentityMatcherService.compareIdentityNames(extractedOcr.fatherName, student.father_name);
+        if (fatherMatch.outcome === 'REVIEW') {
+          return this._handleManualReviewEscalation({
+            documentId,
+            student,
+            discrepancyReason: `The domicile father/guardian name (${extractedOcr.fatherName}) needs staff comparison with the verified record (${student.father_name}).`,
+            connection,
+          });
         }
-      }
-
-      if (!nameMatched) {
-        const targetDesc = candidateTargetNames[0] || student.full_name || 'marksheet transcript';
-        return await this._handleManualReviewEscalation({
-          documentId,
-          student,
-          discrepancyReason: `Name on domicile certificate (${domicileName}) does not match marksheet name (${targetDesc}).`,
-          connection,
-        });
+        if (fatherMatch.outcome === 'MISMATCH') {
+          return this._handleAttemptDiscrepancy({
+            documentId,
+            student,
+            docType,
+            attemptCount,
+            discrepancyReason: `The father/guardian name on the domicile document (${extractedOcr.fatherName}) conflicts with the verified record (${student.father_name}). Please upload the correct document.`,
+            connection,
+          });
+        }
       }
 
       // 2. Name matches! Add extracted city to DB for that student
@@ -404,13 +418,37 @@ export class VerificationDecisionService {
 
     const marksMatch = Number.isFinite(effectiveMarks) && Number.isFinite(extractedOcr?.totalMarks) && extractedOcr.totalMarks > 0 && effectiveMarks >= 0 && effectiveMarks <= extractedOcr.totalMarks &&
       (!targetClaimedMarks || targetClaimedMarks === effectiveMarks);
-    const matchOcrPortal = !portalVerification?.candidateName || (extractedOcr?.candidateName
-      ? IdentityMatcherService.compareNames(extractedOcr.candidateName, portalVerification.candidateName).isMatch
-      : true);
-    const matchOcrStudent = extractedOcr?.candidateName && student.full_name
-      ? IdentityMatcherService.compareNames(extractedOcr.candidateName, student.full_name).isMatch
-      : false;
-    const identityMatched = matchOcrPortal && matchOcrStudent;
+    const identityChecks = [];
+    if (extractedOcr?.candidateName) {
+      identityChecks.push({
+        field: 'candidate name',
+        uploaded: extractedOcr.candidateName,
+        reference: student.full_name,
+        comparison: IdentityMatcherService.compareIdentityNames(extractedOcr.candidateName, student.full_name),
+      });
+      if (portalVerification?.candidateName) {
+        identityChecks.push({
+          field: 'official result name',
+          uploaded: portalVerification.candidateName,
+          reference: student.full_name,
+          comparison: IdentityMatcherService.compareIdentityNames(portalVerification.candidateName, student.full_name),
+        });
+      }
+    }
+    if (extractedOcr?.fatherName && student.father_name) {
+      identityChecks.push({
+        field: "father's name",
+        uploaded: extractedOcr.fatherName,
+        reference: student.father_name,
+        comparison: IdentityMatcherService.compareIdentityNames(extractedOcr.fatherName, student.father_name),
+      });
+    }
+    const marksheetCnic = normalizePakistaniCnic(extractedOcr?.cnic);
+    const verifiedCnic = normalizePakistaniCnic(student.cnic);
+    const marksheetCnicConflict = Boolean(marksheetCnic && verifiedCnic && marksheetCnic !== verifiedCnic);
+    const identityMismatch = identityChecks.find((check) => check.comparison.outcome === 'MISMATCH');
+    const identityNeedsReview = identityChecks.find((check) => check.comparison.outcome === 'REVIEW');
+    const identityMatched = identityChecks.length > 0 && identityChecks.every((check) => check.comparison.outcome === 'MATCH');
     const boardTotal = portalVerification?.totalMarks === null || portalVerification?.totalMarks === undefined
       ? null
       : Number(portalVerification.totalMarks);
@@ -423,10 +461,48 @@ export class VerificationDecisionService {
       return this._handleManualReviewEscalation({ documentId, student, discrepancyReason: 'Simulated OCR data cannot be used for a candidate decision.', connection });
     }
 
-    if (isPass === null || !Number.isFinite(ocrMarks) || !Number.isFinite(extractedOcr?.totalMarks) || !extractedOcr?.candidateName || !portalVerification || !Number.isFinite(Number(portalVerification.boardMarks))) {
-      const explicitReason = portalVerification?.reason
-        || (!portalVerification ? 'No official board gazette uploaded for this board.' : 'Required marksheet or identity data is incomplete.');
+    if (!extractedOcr?.candidateName || !Number.isFinite(ocrMarks) || !Number.isFinite(extractedOcr?.totalMarks) || isPass === null) {
+      return this._handleAttemptDiscrepancy({
+        documentId,
+        student,
+        docType,
+        attemptCount,
+        discrepancyReason: 'The uploaded marksheet does not have readable name, marks, total marks, or pass status. Please upload a clearer image.',
+        connection,
+      });
+    }
+    if (!portalVerification || !Number.isFinite(Number(portalVerification.boardMarks))) {
+      const explicitReason = portalVerification?.reason || 'No official board result is available for this marksheet.';
       return this._handleManualReviewEscalation({ documentId, student, discrepancyReason: explicitReason, connection });
+    }
+
+    if (marksheetCnicConflict) {
+      return this._handleAttemptDiscrepancy({
+        documentId,
+        student,
+        docType,
+        attemptCount,
+        discrepancyReason: `The CNIC printed on this marksheet (${maskPakistaniCnic(marksheetCnic)}) conflicts with the verified CNIC (${maskPakistaniCnic(verifiedCnic)}). Please upload the correct marksheet.`,
+        connection,
+      });
+    }
+    if (identityMismatch) {
+      return this._handleAttemptDiscrepancy({
+        documentId,
+        student,
+        docType,
+        attemptCount,
+        discrepancyReason: `The ${identityMismatch.field} on this document (${identityMismatch.uploaded}) conflicts with the verified CNIC record (${identityMismatch.reference}). Please upload the correct ${docType.replace(/_/g, ' ').toLowerCase()} document.`,
+        connection,
+      });
+    }
+    if (identityNeedsReview) {
+      return this._handleManualReviewEscalation({
+        documentId,
+        student,
+        discrepancyReason: `The ${identityNeedsReview.field} needs staff review against the verified CNIC record (${identityNeedsReview.reference}).`,
+        connection,
+      });
     }
 
     // Check Condition A: Verified Match
@@ -500,6 +576,15 @@ export class VerificationDecisionService {
       [DOCUMENT_VERIFICATION_STATUS.MATCHED, documentId, student.id]
     );
 
+    if (docType === DOCUMENT_TYPES.CNIC_FRONT) {
+      const verifiedCnic = normalizePakistaniCnic(extractedOcr?.cnic);
+      if (!verifiedCnic) throw new Error('A CNIC document cannot be marked matched without exactly 13 readable digits.');
+      await connection.execute(
+        `UPDATE adm_students SET cnic = ? WHERE id = ?`,
+        [verifiedCnic, student.id]
+      );
+    }
+
     // If marksheet, backfill verified marks into adm_students
     if (docType === 'FSC_MARKSHEET' && extractedOcr.obtainedMarks) {
       await connection.execute(
@@ -521,8 +606,9 @@ export class VerificationDecisionService {
     const [unmatched] = await connection.execute(
       `SELECT id FROM adm_student_documents
         WHERE student_id = ?
+          AND doc_type <> ?
           AND verification_status NOT IN (?, ?)`,
-      [student.id, DOCUMENT_VERIFICATION_STATUS.MATCHED, DOCUMENT_VERIFICATION_STATUS.PORTAL_VERIFIED]
+      [student.id, DOCUMENT_TYPES.DOMICILE, DOCUMENT_VERIFICATION_STATUS.MATCHED, DOCUMENT_VERIFICATION_STATUS.PORTAL_VERIFIED]
     );
 
     // Check that all mandatory admission documents exist and are verified
@@ -564,6 +650,10 @@ export class VerificationDecisionService {
       currentPortal: portalVerification,
     });
 
+    if (docType === DOCUMENT_TYPES.CNIC_FRONT) {
+      await this.queueStagedIdentityDocuments({ studentId: student.id, connection });
+    }
+
     // Enqueue MIGRATE_GDRIVE outbox job to archive file and keep Cloudflare R2 / Inodes clean
     const [docRow] = await connection.execute(
       `SELECT storage_key, original_filename, file_mime FROM adm_student_documents WHERE id = ? AND student_id = ?`,
@@ -592,15 +682,36 @@ export class VerificationDecisionService {
     };
   }
 
+  static async queueStagedIdentityDocuments({ studentId, connection }) {
+    const [stagedDocuments] = await connection.execute(
+      `SELECT id FROM adm_student_documents
+        WHERE student_id = ? AND doc_type <> ? AND verification_status = ?
+          AND extracted_data IS NOT NULL`,
+      [studentId, DOCUMENT_TYPES.CNIC_FRONT, DOCUMENT_VERIFICATION_STATUS.PENDING]
+    );
+    for (const doc of stagedDocuments) {
+      await dispatchJob({
+        queueName: 'verification_decisions',
+        jobType: EVENT_TYPES.VERIFY_STAGED_DOCUMENT,
+        payload: { documentId: doc.id, studentId },
+        connection,
+      });
+    }
+  }
+
   /**
    * Condition B: Discrepancy on Attempt 1-2
    */
   static async _handleAttemptDiscrepancy({ documentId, student, docType, attemptCount, discrepancyReason, connection }) {
+    if (attemptCount >= TOKEN_CONFIG.MAX_ATTEMPTS || !student.phone_normalized) {
+      return this._handleManualReviewEscalation({ documentId, student, discrepancyReason, connection });
+    }
+
     await connection.execute(
       `UPDATE adm_student_documents
-          SET verification_status = ?
+          SET verification_status = ?, review_notes = ?
         WHERE id = ? AND student_id = ?`,
-      [DOCUMENT_VERIFICATION_STATUS.DISCREPANCY, documentId, student.id]
+      [DOCUMENT_VERIFICATION_STATUS.DISCREPANCY, discrepancyReason, documentId, student.id]
     );
 
     // Invalidate existing token
@@ -661,6 +772,7 @@ export class VerificationDecisionService {
       status: 'DISCREPANCY_REISSUED',
       nextAttempt,
       overallStatus: STUDENT_OVERALL_STATUS.DOCS_REQUESTED,
+      discrepancyReason,
     };
   }
 

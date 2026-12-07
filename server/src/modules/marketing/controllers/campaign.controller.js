@@ -3,6 +3,8 @@ import { CampaignService } from '../services/campaign.service.js';
 import { parseAndPreviewLeads } from '../services/csv-parser.service.js';
 import { LeadBotService } from '../services/lead-bot.service.js';
 import { WhatsAppManager } from '../../../core/baileys/whatsapp-manager.service.js';
+import { dispatchJob } from '../../../core/queue/outboxBus.js';
+import { EVENT_TYPES } from '../../../contracts/event-types.js';
 import {
   createCampaignSchema,
   leadImportSchema,
@@ -180,6 +182,31 @@ export class CampaignController {
         rawTimestamp: timestamp || new Date(),
       });
 
+      if (!turnResult?.leadId && turnResult?.reply) {
+        await dispatchJob({
+          queueName: 'whatsapp_replies',
+          jobType: EVENT_TYPES.WHATSAPP_MESSAGE,
+          payload: { recipientPhone: normalizedPhone, messageType: 'TRANSACTIONAL', messageText: turnResult.reply },
+        });
+      }
+
+      res.json({ status: 'success', data: turnResult });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async simulateIncomingMessage(req, res, next) {
+    try {
+      const { from, body, timestamp } = incomingMessageWebhookSchema.parse(req.body);
+      const normalizedPhone = normalizePhoneNumber(from);
+      if (!normalizedPhone) return res.status(400).json({ error: 'Invalid sender phone number.' });
+      const turnResult = await LeadBotService.processIncomingMessage({
+        fromPhone: normalizedPhone,
+        messageBody: body,
+        rawTimestamp: timestamp || new Date(),
+        queueReply: false,
+      });
       res.json({ status: 'success', data: turnResult });
     } catch (err) {
       next(err);

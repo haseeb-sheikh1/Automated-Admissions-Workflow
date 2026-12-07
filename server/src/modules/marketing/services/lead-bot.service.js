@@ -8,6 +8,7 @@ import {
   PROGRAM_ELIGIBILITY,
 } from '../marketing.constants.js';
 import { AIKnowledgeService, stripEmojis } from './ai-knowledge.service.js';
+import { normalizePakistaniCnic } from '../../../core/validation/cnic.js';
 
 export class LeadBotService {
   /**
@@ -675,7 +676,7 @@ export class LeadBotService {
    * Main turn processor for incoming applicant WhatsApp messages
    * Deterministic, graceful multi-case qualification engine
    */
-  static async processIncomingMessage({ fromPhone, messageBody, rawTimestamp = new Date(), queueReply = true }, db = pool) {
+  static async processIncomingMessage({ fromPhone, messageBody, rawTimestamp = new Date(), queueReply = true, recipientJid = null }, db = pool) {
     let connection = null;
     try {
       connection = await db.getConnection();
@@ -774,7 +775,7 @@ export class LeadBotService {
             [],
             rawTimestamp,
             {},
-            { queueReply }
+            { queueReply, recipientJid }
           );
           await connection.commit();
           return { reply, leadId: newLeadId, state: CONVERSATION_STATE.AWAITING_INTEREST };
@@ -797,7 +798,7 @@ export class LeadBotService {
             [],
             rawTimestamp,
             {},
-            { queueReply }
+            { queueReply, recipientJid }
           );
 
           await connection.commit();
@@ -816,7 +817,7 @@ export class LeadBotService {
             }
             await LeadBotService.saveTurnAndQueueReply(
               connection, newLeadId, fromPhone, messageBody, reply,
-              CONVERSATION_STATE.AWAITING_MARKS, [], rawTimestamp, {}, { queueReply }
+              CONVERSATION_STATE.AWAITING_MARKS, [], rawTimestamp, {}, { queueReply, recipientJid }
             );
             await connection.commit();
             return { reply, leadId: newLeadId, state: CONVERSATION_STATE.AWAITING_MARKS };
@@ -831,7 +832,7 @@ export class LeadBotService {
               connection, newLeadId, fromPhone, messageBody, reply,
               CONVERSATION_STATE.AWAITING_MARKS, [], rawTimestamp,
               { fscMarks: firstMsgMarks.type === 'OBTAINED_ONLY' ? firstMsgMarks.obtained : null },
-              { queueReply }
+              { queueReply, recipientJid }
             );
             await connection.commit();
             return { reply, leadId: newLeadId, state: CONVERSATION_STATE.AWAITING_MARKS };
@@ -850,7 +851,7 @@ export class LeadBotService {
                   ineligibilityReason: INELIGIBILITY_REASON.BELOW_MINIMUM_MARKS_50,
                   eligibleFor: PROGRAM_ELIGIBILITY.NONE,
                 },
-                { queueReply }
+                { queueReply, recipientJid }
               );
               await connection.commit();
               return { reply, leadId: newLeadId, state: CONVERSATION_STATE.NOT_INTERESTED };
@@ -861,7 +862,7 @@ export class LeadBotService {
                 connection, newLeadId, fromPhone, messageBody, reply,
                 CONVERSATION_STATE.AWAITING_NAME, [], rawTimestamp,
                 { fscMarks: firstMsgMarks.obtained, eligibleFor: elg },
-                { queueReply }
+                { queueReply, recipientJid }
               );
               await connection.commit();
               return { reply, leadId: newLeadId, state: CONVERSATION_STATE.AWAITING_NAME };
@@ -880,7 +881,7 @@ export class LeadBotService {
           [],
           rawTimestamp,
           {},
-          { queueReply }
+          { queueReply, recipientJid }
         );
 
         await connection.commit();
@@ -912,6 +913,7 @@ export class LeadBotService {
       let email = lead.email;
       let eligibleFor = lead.eligible_for;
       let priorDegree = lead.prior_degree;
+      let qualificationBlockedByCnic = false;
 
       switch (currentState) {
         // ---------------------------------------------------------------------
@@ -2348,6 +2350,27 @@ export class LeadBotService {
         }
       }
 
+      // Keep the WhatsApp handoff protected even when a legacy lead row is malformed.
+      if (isEligible && !normalizePakistaniCnic(cnic)) {
+        isEligible = false;
+        qualificationChanged = false;
+        qualificationBlockedByCnic = true;
+        ineligibilityReason = null;
+        nextState = CONVERSATION_STATE.AWAITING_CNIC;
+        cnic = null;
+        const cnicPrompt =
+          'A valid 13-digit CNIC or Form-B number is required to complete your registration. ' +
+          'Please send it in the format *12345-1234567-1*.';
+        if (AIKnowledgeService.isQuestion(messageBody) && replyText) {
+          const contactDetails = /\+92-5822-960510|se@uajk\.edu\.pk|Software Engineering/i.test(replyText)
+            ? ''
+            : '\n\nFor campus-specific details, contact the Department of Software Engineering at +92-5822-960510 or se@uajk.edu.pk.';
+          replyText = `${replyText}${contactDetails}\n\n${cnicPrompt}`;
+        } else {
+          replyText = cnicPrompt;
+        }
+      }
+
       replyText = stripEmojis(replyText);
       if (!replyText || !replyText.trim()) {
         replyText =
@@ -2373,12 +2396,14 @@ export class LeadBotService {
           fscMarks: marksObtained,
           hasMaths,
           eligibleFor,
-          eligibilityStatus: isEligible
+          eligibilityStatus: qualificationBlockedByCnic
+            ? ELIGIBILITY_STATUS.PENDING
+            : isEligible
             ? ELIGIBILITY_STATUS.ELIGIBLE
             : (ineligibilityReason ? ELIGIBILITY_STATUS.INELIGIBLE : lead.eligibility_status),
           ineligibilityReason,
         },
-        { queueReply }
+        { queueReply, recipientJid }
       );
 
       // If newly qualified, publish LEAD_QUALIFIED event to outbox_jobs for Module 3 handoff
@@ -2400,7 +2425,7 @@ export class LeadBotService {
             eligibleFor: eligibleFor || PROGRAM_ELIGIBILITY.SE_SET_CET,
             campaignId: lead.campaign_id || null,
           },
-          availableAt: new Date(Date.now() + 60 * 1000), // Delay document upload link by 1 minute so student can review and correct
+          availableAt: new Date(),
           connection,
         });
 
@@ -2452,7 +2477,7 @@ export class LeadBotService {
     history,
     timestamp,
     extraFields = {},
-    options = { queueReply: true }
+    options = { queueReply: true, recipientJid: null }
   ) {
     const cleanReply = stripEmojis(replyText);
     const safeHistory = Array.isArray(history) ? history : [];
@@ -2519,19 +2544,30 @@ export class LeadBotService {
 
     // Sync to adm_students if student record exists for this lead or phone
     try {
+      const [studentRows] = await connection.execute(
+        `SELECT s.id,
+                EXISTS(SELECT 1 FROM adm_student_documents d
+                        WHERE d.student_id = s.id AND d.doc_type = 'CNIC_FRONT'
+                          AND d.verification_status IN ('MATCHED', 'PORTAL_VERIFIED')) AS cnic_verified
+           FROM adm_students s WHERE s.lead_id = ? OR s.phone_normalized = ? LIMIT 1`,
+        [leadId, phoneNormalized]
+      );
+      const identityIsVerified = Boolean(studentRows[0]?.cnic_verified);
       const studentUpdates = [];
       const studentParams = [];
-      if (extraFields.fullName !== undefined) {
-        studentUpdates.push('full_name = ?');
-        studentParams.push(extraFields.fullName);
-      }
-      if (extraFields.fatherName !== undefined) {
-        studentUpdates.push('father_name = ?');
-        studentParams.push(extraFields.fatherName);
-      }
-      if (extraFields.cnic !== undefined) {
-        studentUpdates.push('cnic = ?');
-        studentParams.push(extraFields.cnic);
+      if (!identityIsVerified) {
+        if (extraFields.fullName !== undefined) {
+          studentUpdates.push('full_name = ?');
+          studentParams.push(extraFields.fullName);
+        }
+        if (extraFields.fatherName !== undefined) {
+          studentUpdates.push('father_name = ?');
+          studentParams.push(extraFields.fatherName);
+        }
+        if (extraFields.cnic !== undefined) {
+          studentUpdates.push('cnic = ?');
+          studentParams.push(normalizePakistaniCnic(extraFields.cnic));
+        }
       }
       if (extraFields.email !== undefined) {
         studentUpdates.push('email = ?');
@@ -2570,7 +2606,7 @@ export class LeadBotService {
           recipientPhone: phoneNormalized,
           messageType: 'TRANSACTIONAL',
           messageText: cleanReply,
-          metadata: { leadId, state: nextState },
+          metadata: { leadId, state: nextState, ...(options.recipientJid ? { recipientJid: options.recipientJid } : {}) },
         },
         connection,
       });

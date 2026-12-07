@@ -31,6 +31,21 @@ registerJobHandler(EVENT_TYPES.PROCESS_OCR_DOCUMENT, async (payload, metadata) =
   }
 });
 
+// Verify OCR-staged documents after the CNIC identity anchor has been confirmed.
+registerJobHandler(EVENT_TYPES.VERIFY_STAGED_DOCUMENT, async (payload, metadata) => {
+  try {
+    await AdmissionIntakeService.processStagedDocumentVerificationJob(payload);
+    console.info(`[Verification Worker] Evaluated staged document #${payload.documentId} for student #${payload.studentId}`);
+  } catch (error) {
+    console.error(`[Verification Worker] Failed staged document #${payload.documentId} (attempt ${metadata.attempts}):`, error.message);
+    if (metadata.attempts >= 2) {
+      await AdmissionIntakeService.markOcrJobFailed({ ...payload, reason: error.message });
+      return;
+    }
+    throw error;
+  }
+});
+
 // Module 3 Google Drive Archive Worker
 registerJobHandler(EVENT_TYPES.MIGRATE_GDRIVE, async (payload) => {
   const result = await AdmissionIntakeService.migrateGDriveJob(payload);
@@ -67,7 +82,7 @@ const reminderCron = cron.schedule('*/15 * * * *', async () => {
 });
 
 const app = createApp();
-const stopOutboxWorker = startOutboxWorker();
+const stopOutboxWorker = startOutboxWorker({ intervalMs: 1000 });
 
 // Ensure database schema has all latest columns on boot
 ensureDatabaseMigrations().catch((err) => {
@@ -90,6 +105,7 @@ async function shutdown(signal) {
   if (reminderCron) reminderCron.stop();
   server.close(async (error) => {
     await stopOutboxWorker();
+    try { await WhatsAppManager.stop(); } catch (stopError) { console.error('WhatsApp shutdown failed:', stopError); }
     try { await closePool(); } catch (closeError) { console.error('Database pool shutdown failed:', closeError); }
     if (error) { console.error('HTTP server shutdown failed:', error); process.exitCode = 1; }
   });

@@ -227,7 +227,7 @@ export function VerificationModuleView() {
     const studentId = typeof student === 'object' ? student.studentId : student;
     const missingDocs = (typeof student === 'object' && student.missingDocuments?.length)
       ? student.missingDocuments
-      : ['FSC_MARKSHEET', 'MATRIC_MARKSHEET', 'CNIC_FRONT', 'DOMICILE'];
+      : ['FSC_MARKSHEET', 'MATRIC_MARKSHEET', 'CNIC_FRONT'];
 
     try {
       const res = await verificationApi.reissueToken({
@@ -251,7 +251,7 @@ export function VerificationModuleView() {
     setConfirmModal({
       isOpen: true,
       title: 'Batch Dispatch Document Upload Requests',
-      message: 'Dispatch document upload requests to all candidates with pending mandatory documents? Single-use secure upload tokens will be created and sent via automated WhatsApp outreach.',
+      message: 'Dispatch document upload requests to all candidates with pending required documents? Single-use secure upload tokens will be created and sent via automated WhatsApp outreach.',
       confirmLabel: 'Dispatch Batch Requests',
       tone: 'primary',
       onConfirm: async () => {
@@ -585,7 +585,7 @@ export function VerificationModuleView() {
                   { key: 'FSC_MARKSHEET', label: 'FSc Marksheet', mandatory: true },
                   { key: 'MATRIC_MARKSHEET', label: 'Matric Marksheet', mandatory: true },
                   { key: 'CNIC_FRONT', label: 'CNIC Front', mandatory: true },
-                  { key: 'DOMICILE', label: 'Domicile Certificate', mandatory: true },
+                  { key: 'DOMICILE', label: 'Domicile Certificate', mandatory: false },
                   { key: 'CNIC_BACK', label: 'CNIC Back', mandatory: false },
                 ];
                 const mandatoryDocKeys = docKeys.filter((d) => d.mandatory !== false);
@@ -803,7 +803,7 @@ export function VerificationModuleView() {
                         ) : item.overallStatus === 'VERIFIED' ? (
                           <span className="inline-flex items-center gap-1.5 text-emerald-700 font-medium">
                             <IconCheck className="size-3.5" />
-                            <span>All mandatory documents verified</span>
+                            <span>All required documents verified</span>
                           </span>
                         ) : (
                           <span className="inline-flex items-center gap-1.5 text-blue-700 font-medium">
@@ -829,7 +829,7 @@ export function VerificationModuleView() {
                           onClick={() => {
                             setReissueForm({
                               studentId: item.studentId,
-                              docTypes: item.missingDocuments?.length ? item.missingDocuments : ['FSC_MARKSHEET', 'MATRIC_MARKSHEET', 'CNIC_FRONT', 'DOMICILE'],
+                              docTypes: item.missingDocuments?.length ? item.missingDocuments : ['FSC_MARKSHEET', 'MATRIC_MARKSHEET', 'CNIC_FRONT'],
                               expiresInHours: 48,
                             });
                             setActiveTab('reissue');
@@ -1066,7 +1066,7 @@ export function VerificationModuleView() {
                 setReissueForm((prev) => ({
                   ...prev,
                   studentId: val,
-                  docTypes: c?.missingDocuments?.length ? c.missingDocuments : ['FSC_MARKSHEET', 'MATRIC_MARKSHEET', 'CNIC_FRONT', 'DOMICILE'],
+                  docTypes: c?.missingDocuments?.length ? c.missingDocuments : ['FSC_MARKSHEET', 'MATRIC_MARKSHEET', 'CNIC_FRONT'],
                 }));
               }}
               className="w-full rounded-lg border border-slate-200 bg-white p-2.5 text-xs font-medium text-slate-800 shadow-2xs focus:border-blue-600 focus:outline-none cursor-pointer"
@@ -1105,7 +1105,7 @@ export function VerificationModuleView() {
                     { key: 'FSC_MARKSHEET', label: 'FSc / HSSC Marksheet', mandatory: true },
                     { key: 'MATRIC_MARKSHEET', label: 'Matric / SSC Marksheet', mandatory: true },
                     { key: 'CNIC_FRONT', label: 'CNIC Front', mandatory: true },
-                    { key: 'DOMICILE', label: 'Domicile Certificate', mandatory: true },
+                    { key: 'DOMICILE', label: 'Domicile Certificate', mandatory: false },
                     { key: 'CNIC_BACK', label: 'CNIC Back', mandatory: false },
                   ].map((docDef) => {
                     const verifiedInfo = selectedCandidate.verifiedDocuments?.[docDef.key];
@@ -1191,7 +1191,7 @@ export function VerificationModuleView() {
 
             <div>
               <label className="block font-semibold text-slate-700 mb-1.5">
-                Required Document Types to Include in Link:
+                Document Types to Include in Link:
               </label>
               <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/50 p-3.5">
                 {[
@@ -1199,7 +1199,7 @@ export function VerificationModuleView() {
                   { id: 'MATRIC_MARKSHEET', label: 'Matric / SSC Marksheet', mandatory: true },
                   { id: 'CNIC_FRONT', label: 'CNIC Front', mandatory: true },
                   { id: 'CNIC_BACK', label: 'CNIC Back', mandatory: false },
-                  { id: 'DOMICILE', label: 'Domicile Certificate', mandatory: true },
+                  { id: 'DOMICILE', label: 'Domicile Certificate', mandatory: false },
                 ].map((item) => {
                   const isVerified = selectedCandidate?.verifiedDocuments?.[item.id]?.isVerified;
                   const isMissing = selectedCandidate?.missingDocuments?.includes(item.id);

@@ -7,10 +7,13 @@ import pino from 'pino';
 import QRCode from 'qrcode';
 import { useMySQLAuthState } from './mysql-auth-store.js';
 import { pool } from '../db/pool.js';
-import { claimJobs, completeJob, retryJob } from '../queue/outboxBus.js';
+import { claimJobs, completeJob, extendLease, retryJob } from '../queue/outboxBus.js';
+import { dispatchJob } from '../queue/outboxBus.js';
 import { EVENT_TYPES } from '../../contracts/event-types.js';
 import { LeadBotService } from '../../modules/marketing/services/lead-bot.service.js';
 import { normalizePhoneNumber } from '../../modules/marketing/services/csv-parser.service.js';
+
+const WHATSAPP_LEADER_LOCK = 'se_admissions_whatsapp_socket';
 
 class WhatsAppManagerService {
   constructor() {
@@ -22,6 +25,15 @@ class WhatsAppManagerService {
     this.lastError = null;
     this.isPolling = false;
     this.isStarting = false;
+    this.isStopped = false;
+    this.pollTimer = null;
+    this.pollBusy = false;
+    this.pollTask = null;
+    this.pollDelayMs = 500;
+    this.reconnectTimer = null;
+    this.statusHeartbeat = null;
+    this.leaderConnection = null;
+    this.reconnectDelayMs = 2000;
     this.qrListeners = [];
     this.studentQueues = new Map();
   }
@@ -42,6 +54,81 @@ class WhatsAppManagerService {
       }
     });
     return next;
+  }
+
+  static extractMessageText(content) {
+    let message = content;
+    for (let depth = 0; depth < 4; depth += 1) {
+      const wrapped = message?.ephemeralMessage?.message ||
+        message?.viewOnceMessage?.message ||
+        message?.viewOnceMessageV2?.message ||
+        message?.documentWithCaptionMessage?.message;
+      if (!wrapped) break;
+      message = wrapped;
+    }
+    return message?.conversation ||
+      message?.extendedTextMessage?.text ||
+      message?.imageMessage?.caption ||
+      message?.videoMessage?.caption ||
+      message?.documentMessage?.caption ||
+      message?.buttonsResponseMessage?.selectedDisplayText ||
+      message?.listResponseMessage?.title ||
+      message?.templateButtonReplyMessage?.selectedDisplayText ||
+      message?.interactiveResponseMessage?.body?.text ||
+      '';
+  }
+
+  scheduleReconnect(db = pool, requestedDelayMs = null) {
+    if (this.isStopped || this.reconnectTimer) return;
+    const delay = requestedDelayMs ?? this.reconnectDelayMs;
+    this.reconnectDelayMs = Math.min(this.reconnectDelayMs * 2, 30_000);
+    console.warn(`[WhatsApp] Reconnecting in ${Math.ceil(delay / 1000)}s.`);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      void this.startSocket(db);
+    }, delay);
+  }
+
+  async stop() {
+    const wasOwner = Boolean(this.sock || this.leaderConnection);
+    this.isStopped = true;
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    if (this.pollTimer) clearTimeout(this.pollTimer);
+    this.pollTimer = null;
+    this.isPolling = false;
+    if (this.statusHeartbeat) clearInterval(this.statusHeartbeat);
+    this.statusHeartbeat = null;
+    if (this.sock) {
+      const socket = this.sock;
+      this.sock = null;
+      try { socket.end(undefined); } catch {}
+    }
+    if (this.pollTask) await this.pollTask.catch(() => {});
+    if (wasOwner) await this.recordStatus({ status: 'DISCONNECTED', error: 'WhatsApp service stopped.' });
+    if (this.leaderConnection) {
+      try { await this.leaderConnection.query('SELECT RELEASE_LOCK(?)', [WHATSAPP_LEADER_LOCK]); } catch {}
+      this.leaderConnection.release();
+      this.leaderConnection = null;
+    }
+  }
+
+  async acquireLeaderLock(db) {
+    if (this.leaderConnection) return true;
+    if (typeof db.getConnection !== 'function') return true;
+    const connection = await db.getConnection();
+    try {
+      const [rows] = await connection.query('SELECT GET_LOCK(?, 0) AS acquired', [WHATSAPP_LEADER_LOCK]);
+      if (Number(rows?.[0]?.acquired) !== 1) {
+        connection.release();
+        return false;
+      }
+      this.leaderConnection = connection;
+      return true;
+    } catch (error) {
+      connection.release();
+      throw error;
+    }
   }
 
   async recordStatus({ status, phone = null, qr = false, qrDataUrl = null, qrString = null, error = null }, db = pool) {
@@ -119,24 +206,33 @@ class WhatsAppManagerService {
   }
 
   async startSocket(db = pool) {
-    if (this.isStarting) return;
+    this.isStopped = false;
+    if (this.isStarting || this.sock) return;
     this.isStarting = true;
 
     try {
+      if (!(await this.acquireLeaderLock(db))) {
+        console.info('[WhatsApp] Another process owns the WhatsApp session; this process will retry shortly.');
+        this.scheduleReconnect(db, 10_000);
+        return;
+      }
       const { state, saveCreds } = await useMySQLAuthState('default', db);
       const { version } = await fetchLatestBaileysVersion();
+      if (this.isStopped) return;
 
-      this.sock = makeWASocket({
+      const socket = makeWASocket({
         version,
         auth: state,
         logger: pino({ level: 'silent' }),
         printQRInTerminal: false,
         syncFullHistory: false,
       });
+      this.sock = socket;
 
-      this.sock.ev.on('creds.update', saveCreds);
+      socket.ev.on('creds.update', saveCreds);
 
-      this.sock.ev.on('connection.update', async (update) => {
+      socket.ev.on('connection.update', async (update) => {
+        if (socket !== this.sock) return;
         const { connection, lastDisconnect, qr } = update;
 
         if (qr) {
@@ -168,17 +264,20 @@ class WhatsAppManagerService {
         if (connection === 'close') {
           const statusCode = lastDisconnect?.error?.output?.statusCode;
           const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+          console.warn(`[WhatsApp] Connection closed (code ${statusCode || 'unknown'}).`);
+          this.sock = null;
+          if (this.statusHeartbeat) clearInterval(this.statusHeartbeat);
+          this.statusHeartbeat = null;
           this.status = shouldReconnect ? 'RECONNECTING' : 'DISCONNECTED';
           await this.recordStatus({
             status: shouldReconnect ? 'RECONNECTING' : 'DISCONNECTED',
             error: statusCode ? `Closed code ${statusCode}` : 'Disconnected',
           }, db);
 
-          if (shouldReconnect) {
-            setTimeout(() => this.startSocket(db), 5000);
-          }
+          if (shouldReconnect) this.scheduleReconnect(db);
         } else if (connection === 'open') {
-          const userJid = this.sock.user?.id || '';
+          this.reconnectDelayMs = 2000;
+          const userJid = socket.user?.id || '';
           const userPhone = userJid.split(':')[0] || userJid.split('@')[0];
           this.connectedPhone = userPhone;
           this.qrDataUrl = null;
@@ -190,11 +289,44 @@ class WhatsAppManagerService {
             qrDataUrl: null,
             qrString: null,
           }, db);
+          if (this.statusHeartbeat) clearInterval(this.statusHeartbeat);
+          this.statusHeartbeat = setInterval(() => {
+            if (socket !== this.sock || !socket.user) return;
+            void (async () => {
+              try {
+                if (this.leaderConnection) {
+                  const [lockRows] = await this.leaderConnection.query(
+                    'SELECT IS_USED_LOCK(?) AS owner, CONNECTION_ID() AS connectionId',
+                    [WHATSAPP_LEADER_LOCK]
+                  );
+                  if (String(lockRows?.[0]?.owner) !== String(lockRows?.[0]?.connectionId)) {
+                    throw new Error('WhatsApp process lock was lost.');
+                  }
+                }
+                await this.recordStatus({ status: 'CONNECTED', phone: userPhone }, db);
+              } catch (error) {
+                console.error('[WhatsApp] Session ownership heartbeat failed:', error.message);
+                if (socket !== this.sock) return;
+                this.sock = null;
+                if (this.statusHeartbeat) clearInterval(this.statusHeartbeat);
+                this.statusHeartbeat = null;
+                try { socket.end(undefined); } catch {}
+                if (this.leaderConnection) {
+                  try { this.leaderConnection.release(); } catch {}
+                  this.leaderConnection = null;
+                }
+                this.status = 'RECONNECTING';
+                await this.recordStatus({ status: 'RECONNECTING', error: error.message }, db);
+                this.scheduleReconnect(db);
+              }
+            })();
+          }, 30_000);
+          console.info(`[WhatsApp] Connected as +${userPhone}.`);
         }
       });
 
       // Listen to inbound messages
-      this.sock.ev.on('messages.upsert', async ({ messages, type }) => {
+      socket.ev.on('messages.upsert', async ({ messages, type }) => {
         if (type !== 'notify' || !Array.isArray(messages)) return;
 
         // Process all inbound student messages in parallel across students
@@ -204,13 +336,8 @@ class WhatsAppManagerService {
             const jid = msg.key?.remoteJid;
             if (!jid || isJidGroup(jid) || jid.endsWith('@broadcast')) return;
 
-            const rawText =
-              msg.message.conversation ||
-              msg.message.extendedTextMessage?.text ||
-              msg.message.imageMessage?.caption ||
-              '';
-
-            if (!rawText.trim()) return;
+            const rawText = WhatsAppManagerService.extractMessageText(msg.message) ||
+              'I received your message. I can currently read text and captions. Please send your question as text.';
 
             let senderPhone = null;
             if (jid.endsWith('@lid')) {
@@ -223,59 +350,43 @@ class WhatsAppManagerService {
               senderPhone = normalizePhoneNumber(jid.split('@')[0]);
             }
             if (!senderPhone) return;
+            console.info(`[WhatsApp] Incoming message from +${senderPhone}; queueing a reply.`);
 
             // Enqueue sequentially for this specific student, but concurrently across other students
             return this.enqueueForStudent(senderPhone, async () => {
               try {
-                await this.sock.sendPresenceUpdate('composing', jid).catch(() => {});
+                await socket.sendPresenceUpdate('composing', jid).catch(() => {});
                 const turnResult = await LeadBotService.processIncomingMessage({
                   fromPhone: senderPhone,
                   messageBody: rawText,
-                  queueReply: false,
+                  queueReply: true,
+                  recipientJid: jid,
                 }, db);
-
-                const replyText =
-                  turnResult?.reply?.trim() ||
-                  "Assalam-o-Alaikum! Thank you for reaching out to the Department of Software Engineering at UAJK. How may I assist you with your admissions inquiry today?";
-
-                // Attempt primary delivery
-                try {
-                  await this.sock.sendMessage(jid, { text: replyText });
-                } catch (sendErr) {
-                  // Fallback delivery if JID format was @lid or differed from canonical phone
-                  let fallbackSent = false;
-                  if (jid.endsWith('@lid') && senderPhone) {
-                    try {
-                      await this.sock.sendMessage(`${senderPhone}@s.whatsapp.net`, { text: replyText });
-                      fallbackSent = true;
-                    } catch {}
-                  } else if (!jid.endsWith('@lid') && senderPhone && senderPhone.length >= 14) {
-                    try {
-                      await this.sock.sendMessage(`${senderPhone}@lid`, { text: replyText });
-                      fallbackSent = true;
-                    } catch {}
-                  }
-                  if (!fallbackSent) {
-                    throw sendErr;
-                  }
+                if (!turnResult?.leadId && turnResult?.reply) {
+                  await dispatchJob({
+                    queueName: 'whatsapp_replies',
+                    jobType: EVENT_TYPES.WHATSAPP_MESSAGE,
+                    payload: { recipientPhone: senderPhone, messageType: 'TRANSACTIONAL', messageText: turnResult.reply },
+                  });
                 }
               } catch (err) {
                 console.error(`[LeadBot Error for ${senderPhone}]:`, err.message);
-                // Graceful fallback response: ensure student is never left in the dark or feeling ignored
                 try {
-                  const fallbackNotice =
-                    "Assalam-o-Alaikum! Thank you for your message. I am right here with you. Feel free to ask any question regarding our programs (SE, SET, CET), eligibility criteria, fee structure, or hostel facilities. You can also reach our department helpline at +92-5822-960510.";
-                  await this.sock.sendMessage(jid, { text: fallbackNotice }).catch(async () => {
-                    if (senderPhone) {
-                      await this.sock.sendMessage(`${senderPhone}@s.whatsapp.net`, { text: fallbackNotice }).catch(() => {});
-                    }
+                  await dispatchJob({
+                    queueName: 'whatsapp_replies',
+                    jobType: EVENT_TYPES.WHATSAPP_MESSAGE,
+                    payload: {
+                      recipientPhone: senderPhone,
+                      messageType: 'TRANSACTIONAL',
+                      messageText: 'Thank you for your message. I am having a temporary issue and will reply as soon as I can. Please send your question as text if you sent a voice note or attachment.',
+                      metadata: { recipientJid: jid },
+                    },
                   });
-                } catch {}
+                } catch (queueErr) {
+                  console.error(`[WhatsApp Reply Queue Error for ${senderPhone}]:`, queueErr.message);
+                }
               } finally {
-                // Guaranteed presence cleanup: clear typing indicator under all circumstances
-                try {
-                  await this.sock.sendPresenceUpdate('paused', jid).catch(() => {});
-                } catch {}
+                await socket.sendPresenceUpdate('paused', jid).catch(() => {});
               }
             });
           })
@@ -285,6 +396,10 @@ class WhatsAppManagerService {
       this.startOutboxPollingLoop(db);
     } catch (err) {
       console.warn('[WhatsApp Socket start deferred]:', err.message);
+      this.status = 'RECONNECTING';
+      this.lastError = err.message;
+      await this.recordStatus({ status: 'RECONNECTING', error: err.message }, db);
+      if (!this.isStopped) this.scheduleReconnect(db);
     } finally {
       this.isStarting = false;
     }
@@ -292,10 +407,19 @@ class WhatsAppManagerService {
 
   async resetSession(db = pool) {
     try {
-      if (this.sock) {
-        try { this.sock.end(undefined); } catch {}
-        this.sock = null;
+      if (!(await this.acquireLeaderLock(db))) {
+        throw new Error('Another process currently owns the WhatsApp session. Stop that process before resetting the session.');
       }
+      if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+      if (this.statusHeartbeat) clearInterval(this.statusHeartbeat);
+      this.statusHeartbeat = null;
+      if (this.sock) {
+        const socket = this.sock;
+        this.sock = null;
+        try { socket.end(undefined); } catch {}
+      }
+      this.isStopped = false;
 
       // Wipe session credentials from sys_baileys_auth
       await db.execute(`DELETE FROM sys_baileys_auth WHERE session_id = 'default'`);
@@ -321,7 +445,7 @@ class WhatsAppManagerService {
         });
       });
 
-      this.startSocket(db);
+      void this.startSocket(db);
       const generatedQrUrl = await qrPromise;
 
       return {
@@ -337,71 +461,59 @@ class WhatsAppManagerService {
   startOutboxPollingLoop(db = pool) {
     if (this.isPolling) return;
     this.isPolling = true;
-
-    setInterval(async () => {
-      if (!this.sock || !this.sock.user || this.status !== 'CONNECTED') return;
-
+    const poll = async () => {
+      if (!this.isPolling || this.isStopped) return;
+      if (this.pollBusy || !this.sock?.user || this.status !== 'CONNECTED') {
+        this.pollTimer = setTimeout(() => { this.pollTask = poll(); }, this.pollDelayMs);
+        return;
+      }
+      this.pollBusy = true;
       try {
-        const { jobs, lockOwner } = await claimJobs({
-          batchSize: 1,
-          jobTypes: [EVENT_TYPES.WHATSAPP_MESSAGE],
-        });
-
+        const socket = this.sock;
+        const { jobs, lockOwner } = await claimJobs({ batchSize: 1, jobTypes: [EVENT_TYPES.WHATSAPP_MESSAGE] });
         for (const job of jobs) {
+          const heartbeat = setInterval(() => {
+            void extendLease(job.id, lockOwner).catch((error) => console.error(`[WhatsApp] Lease renewal failed for job ${job.id}:`, error.message));
+          }, 20_000);
           const { recipientPhone, messageText } = job.payload;
-          let jid = `${recipientPhone}@s.whatsapp.net`;
-          if (recipientPhone.length >= 14 && !recipientPhone.startsWith('92')) {
-            jid = `${recipientPhone}@lid`;
-          }
-
+          const jid = job.payload?.metadata?.recipientJid || `${recipientPhone}@s.whatsapp.net`;
           try {
-            await this.sock.sendPresenceUpdate('composing', jid);
-            await new Promise((r) => setTimeout(r, 1500));
-            await this.sock.sendMessage(jid, { text: messageText });
-            await this.sock.sendPresenceUpdate('paused', jid);
+            if (socket !== this.sock || !socket.user) throw new Error('WhatsApp disconnected before delivery.');
+            await socket.sendMessage(jid, { text: messageText });
             await completeJob(job.id, lockOwner);
-
             if (job.payload?.metadata?.snapshotId && job.payload?.metadata?.studentId) {
-              await pool.execute(
+              await db.execute(
                 `UPDATE mrt_entries SET notification_sent = TRUE, notification_sent_at = CURRENT_TIMESTAMP(3)
                  WHERE snapshot_id = ? AND student_id = ?`,
                 [job.payload.metadata.snapshotId, job.payload.metadata.studentId]
-              ).catch(() => {});
+              ).catch((error) => console.error('[WhatsApp] Could not update notification status:', error.message));
             }
+            console.info(`[WhatsApp] Sent outbox job ${job.id} to ${jid}.`);
           } catch (deliveryErr) {
-            let fallbackDelivered = false;
-            if (!jid.endsWith('@lid') && recipientPhone.length >= 14) {
-              try {
-                const lidJid = `${recipientPhone}@lid`;
-                await this.sock.sendMessage(lidJid, { text: messageText });
-                await completeJob(job.id, lockOwner);
-                fallbackDelivered = true;
-                if (job.payload?.metadata?.snapshotId && job.payload?.metadata?.studentId) {
-                  await pool.execute(
-                    `UPDATE mrt_entries SET notification_sent = TRUE, notification_sent_at = CURRENT_TIMESTAMP(3)
-                     WHERE snapshot_id = ? AND student_id = ?`,
-                    [job.payload.metadata.snapshotId, job.payload.metadata.studentId]
-                  ).catch(() => {});
-                }
-              } catch {}
+            console.error(`[WhatsApp] Delivery attempt ${job.attempts} failed for job ${job.id} (${jid}):`, deliveryErr.message);
+            if (job.attempts >= 8) {
+              console.error(`[WhatsApp] Job ${job.id} exhausted retries and is marked FAILED. Check the recipient number and WhatsApp connection.`);
             }
-            if (!fallbackDelivered) {
-              await retryJob(job, lockOwner, deliveryErr);
-              if (String(deliveryErr?.message).includes('Closed') || String(deliveryErr?.message).includes('disconnect')) {
-                this.status = 'RECONNECTING';
-              }
-              if (job.attempts >= 4 && job.payload?.metadata?.snapshotId && job.payload?.metadata?.studentId) {
-                await pool.execute(
-                  `UPDATE mrt_entries SET notification_sent = FALSE, notification_sent_at = NULL
-                   WHERE snapshot_id = ? AND student_id = ?`,
-                  [job.payload.metadata.snapshotId, job.payload.metadata.studentId]
-                ).catch(() => {});
-              }
-            }
+            await retryJob(job, lockOwner, deliveryErr, {
+              maxAttempts: 8,
+              delaySeconds: [5, 15, 30, 60, 120, 300, 600],
+            }).catch((error) => console.error(`[WhatsApp] Could not schedule retry for job ${job.id}:`, error.message));
+          } finally {
+            clearInterval(heartbeat);
           }
         }
-      } catch {}
-    }, 5000);
+        this.pollDelayMs = 500;
+      } catch (error) {
+        console.error('[WhatsApp] Outbox poll failed:', error.message);
+        this.pollDelayMs = Math.min(this.pollDelayMs * 2, 30_000);
+      } finally {
+        this.pollBusy = false;
+        if (this.isPolling && !this.isStopped) {
+          this.pollTimer = setTimeout(() => { this.pollTask = poll(); }, this.pollDelayMs);
+        }
+      }
+    };
+    this.pollTask = poll();
   }
 }
 

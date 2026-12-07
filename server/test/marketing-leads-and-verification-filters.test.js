@@ -51,7 +51,7 @@ test('Extended CSV Parser: parses all student profile fields including fatherNam
   assert.equal(lead1.fullName, 'Muhammad Ali');
   assert.equal(lead1.fatherName, 'Tariq Mahmood');
   assert.equal(lead1.phoneNormalized, '923001234567');
-  assert.equal(lead1.cnic, '82101-1234567-1');
+  assert.equal(lead1.cnic, '8210112345671');
   assert.equal(lead1.email, 'ali.tariq@gmail.com');
   assert.equal(lead1.city, 'Mirpur');
   assert.equal(lead1.priorDegree, 'Pre-Engineering');
