@@ -596,6 +596,11 @@ export function VerificationModuleView() {
                   (item.discrepancyNotes && item.discrepancyNotes.trim()) ||
                   (item.problemDocs && item.problemDocs.length > 0)
                 );
+                const reviewText = [
+                  item.discrepancyNotes,
+                  ...(item.problemDocs || []).map((doc) => doc.notes),
+                ].filter(Boolean).join(' ');
+                const gazetteUploadRequired = /gazette.*(upload|not available|not configured)|upload.*gazette|no official board gazette/i.test(reviewText);
 
                 return (
                   <div
@@ -673,7 +678,9 @@ export function VerificationModuleView() {
                           <IconAlertTriangle className="size-4 shrink-0 text-amber-700 mt-0.5" />
                           <div className="space-y-1">
                             <strong className="text-amber-900 font-bold block">
-                              Attention Required: Document Discrepancy or Review Flag
+                              {gazetteUploadRequired
+                                ? 'Admissions Action Required: Upload Matching Gazette'
+                                : 'Attention Required: Document Discrepancy or Review Flag'}
                             </strong>
                             <div className="text-amber-800 leading-relaxed font-sans">
                               {item.discrepancyNotes ||
@@ -681,6 +688,16 @@ export function VerificationModuleView() {
                                   ? `Problem detected in: ${item.problemDocs.map((d) => `${d.type} (${d.status})`).join(', ')}`
                                   : 'Candidate has been escalated for manual review inspection.')}
                             </div>
+                            {gazetteUploadRequired && (
+                              <button
+                                type="button"
+                                onClick={() => setActiveTab('sources')}
+                                className="mt-2 inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 cursor-pointer"
+                              >
+                                <IconUploadCloud className="size-3.5" />
+                                Upload matching gazette
+                              </button>
+                            )}
                           </div>
                         </div>
                       </div>

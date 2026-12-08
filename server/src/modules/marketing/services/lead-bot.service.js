@@ -2350,6 +2350,42 @@ export class LeadBotService {
         }
       }
 
+      // Block duplicate CNICs before saving the lead as qualified or publishing it to admissions.
+      const normalizedLeadCnic = normalizePakistaniCnic(cnic);
+      if (normalizedLeadCnic) {
+        const [existingCnicOwners] = await connection.execute(
+          `SELECT id FROM mkt_leads
+            WHERE REPLACE(REPLACE(cnic, '-', ''), ' ', '') = ? AND id <> ?
+           UNION ALL
+           SELECT id FROM adm_students
+            WHERE REPLACE(REPLACE(cnic, '-', ''), ' ', '') = ?
+              AND (lead_id IS NULL OR lead_id <> ?)
+           LIMIT 1`,
+          [normalizedLeadCnic, lead.id, normalizedLeadCnic, lead.id]
+        );
+        if (existingCnicOwners.length) {
+          isEligible = false;
+          qualificationChanged = false;
+          const sameCnicWasAlreadySubmitted =
+            normalizePakistaniCnic(lead.cnic) === normalizedLeadCnic;
+          if (sameCnicWasAlreadySubmitted) {
+            qualificationBlockedByCnic = false;
+            ineligibilityReason = 'ALREADY_REGISTERED';
+            nextState = CONVERSATION_STATE.NOT_INTERESTED;
+            replyText =
+              'Thank you for rechecking. A student with this CNIC / Form-B is already registered with us, so we cannot start another registration. ' +
+              'If you need help with the existing application, please contact the Admissions Office at +92-5822-960510.';
+          } else {
+            qualificationBlockedByCnic = true;
+            ineligibilityReason = null;
+            nextState = CONVERSATION_STATE.AWAITING_CNIC;
+            replyText =
+              'A student with this CNIC / Form-B already exists in our records. Are you sure the number you entered is correct? ' +
+              'Please check it and retype the full 13-digit CNIC / Form-B so we can continue.';
+          }
+        }
+      }
+
       // Keep the WhatsApp handoff protected even when a legacy lead row is malformed.
       if (isEligible && !normalizePakistaniCnic(cnic)) {
         isEligible = false;

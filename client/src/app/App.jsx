@@ -7,6 +7,9 @@ import { Button } from '../core/ui/primitives.jsx';
 const UserManagementView = lazy(() =>
   import('../modules/auth/UserManagementView.jsx').then((m) => ({ default: m.UserManagementView }))
 );
+const OperationsView = lazy(() =>
+  import('../modules/operations/OperationsView.jsx').then((m) => ({ default: m.OperationsView }))
+);
 const MarketingModuleView = lazy(() =>
   import('../modules/marketing/MarketingModuleView.jsx').then((m) => ({ default: m.MarketingModuleView }))
 );
@@ -245,6 +248,19 @@ export function App() {
                   Staff Management
                 </span>
               </button>
+              <button
+                type="button"
+                title={sidebarCollapsed ? 'System Operations' : undefined}
+                aria-label="System Operations"
+                onClick={() => selectNavigation('operations')}
+                className={`relative mt-1 flex h-10 w-full items-center gap-2.5 rounded-lg px-2.5 text-left transition cursor-pointer text-xs ${sidebarCollapsed ? 'lg:justify-center lg:gap-0 lg:px-0' : ''} ${currentNav === 'operations' ? 'bg-blue-50 text-blue-700 font-semibold border border-blue-200/80 shadow-2xs' : 'text-slate-600 hover:bg-slate-100/80 hover:text-slate-900 font-medium border border-transparent'}`}
+                aria-current={currentNav === 'operations' ? 'page' : undefined}
+              >
+                <div className={`flex size-5 shrink-0 items-center justify-center rounded font-mono text-[10px] font-bold ${currentNav === 'operations' ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-600'}`}>
+                  <IconRefresh className="size-3" />
+                </div>
+                <span className={`${sidebarCollapsed ? 'lg:hidden' : ''} truncate text-xs font-medium`}>System Operations</span>
+              </button>
             </>
           )}
         </nav>
@@ -384,6 +400,15 @@ export function App() {
                   </h1>
                 </div>
                 <UserManagementView />
+              </div>
+            )}
+
+            {currentNav === 'operations' && isSuperAdmin && (
+              <div>
+                <div className="mb-5 flex items-center justify-between border-b border-slate-200/80 pb-3.5">
+                  <h1 className="m-0 text-xl font-bold tracking-tight text-slate-900 sm:text-2xl">System Operations</h1>
+                </div>
+                <OperationsView />
               </div>
             )}
           </Suspense>

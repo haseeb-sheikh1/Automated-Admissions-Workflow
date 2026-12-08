@@ -9,6 +9,7 @@ import { authRoutes } from './modules/auth/index.js';
 import { marketingRoutes } from './modules/marketing/index.js';
 import { verificationRoutes } from './modules/verification/index.js';
 import { meritRoutes } from './modules/merit/index.js';
+import { operationsRoutes } from './modules/operations/operations.routes.js';
 import { errorHandler, notFoundHandler } from './core/http/error-handler.js';
 import { pool } from './core/db/pool.js';
 
@@ -50,6 +51,7 @@ export function createApp() {
   app.use(`${config.API_BASE_PATH}/marketing`, marketingRoutes);
   app.use(`${config.API_BASE_PATH}/verification`, verificationRoutes);
   app.use(`${config.API_BASE_PATH}/merit`, meritRoutes);
+  app.use(`${config.API_BASE_PATH}/ops`, operationsRoutes);
 
   // Rate-limited and validated public upload link redirect handlers
   const redirectLimiter = rateLimit({

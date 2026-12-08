@@ -115,15 +115,37 @@ export class CampaignService {
 
       const batchSize = 250;
       let insertedCount = 0;
+      const importedCnics = new Set();
 
       for (let i = 0; i < leads.length; i += batchSize) {
         const batch = leads.slice(i, i + batchSize);
+        const batchCnics = [...new Set(batch.map((lead) => lead.cnic ? normalizePakistaniCnic(lead.cnic) : null).filter(Boolean))];
+        const existingCnics = new Set();
+        if (batchCnics.length) {
+          const placeholders = batchCnics.map(() => '?').join(',');
+          const [existingLeadRows] = await connection.query(
+            `SELECT cnic FROM mkt_leads WHERE REPLACE(REPLACE(cnic, '-', ''), ' ', '') IN (${placeholders})`,
+            batchCnics
+          );
+          const [existingStudentRows] = await connection.query(
+            `SELECT cnic FROM adm_students WHERE REPLACE(REPLACE(cnic, '-', ''), ' ', '') IN (${placeholders})`,
+            batchCnics
+          );
+          for (const row of [...existingLeadRows, ...existingStudentRows]) {
+            const normalized = normalizePakistaniCnic(row.cnic);
+            if (normalized) existingCnics.add(normalized);
+          }
+        }
         const values = [];
         const placeholders = batch.map((lead) => {
           const normalizedCnic = lead.cnic ? normalizePakistaniCnic(lead.cnic) : null;
           if (lead.cnic && !normalizedCnic) {
             throw new AppError(400, 'INVALID_CNIC', `Lead ${lead.phoneNormalized || lead.phoneRaw || ''} has an invalid CNIC. Enter exactly 13 digits.`);
           }
+          if (normalizedCnic && (existingCnics.has(normalizedCnic) || importedCnics.has(normalizedCnic))) {
+            throw new AppError(409, 'STUDENT_ALREADY_EXISTS', 'A student with this CNIC / Form-B is already registered. This lead cannot be added as a new student.');
+          }
+          if (normalizedCnic) importedCnics.add(normalizedCnic);
           const isEligible = lead.fscMarks && (Number(lead.fscMarks) >= 550 || Number(lead.fscMarks) >= 50) && lead.hasMaths !== false;
           values.push(
             campaignId,
@@ -393,6 +415,21 @@ export class CampaignService {
         : (updates.cnic === null || updates.cnic === '' ? null : normalizePakistaniCnic(updates.cnic));
       if (updates.cnic !== undefined && updates.cnic !== null && updates.cnic !== '' && !submittedCnic) {
         throw new AppError(400, 'INVALID_CNIC', 'Enter a valid 13-digit CNIC or Form-B number.');
+      }
+      if (submittedCnic) {
+        const [duplicateCnicRows] = await connection.query(
+          `SELECT id FROM mkt_leads
+            WHERE REPLACE(REPLACE(cnic, '-', ''), ' ', '') = ? AND id <> ?
+           UNION ALL
+           SELECT id FROM adm_students
+            WHERE REPLACE(REPLACE(cnic, '-', ''), ' ', '') = ?
+              AND (lead_id IS NULL OR lead_id <> ?)
+           LIMIT 1`,
+          [submittedCnic, Number(leadId), submittedCnic, Number(leadId)]
+        );
+        if (duplicateCnicRows.length) {
+          throw new AppError(409, 'STUDENT_ALREADY_EXISTS', 'A student with this CNIC / Form-B is already registered. This lead cannot be qualified as a new student.');
+        }
       }
       const resultingEligibility = updates.eligibilityStatus ?? cur.eligibility_status;
       const resultingConversationState = updates.conversationState ?? cur.conversation_state;

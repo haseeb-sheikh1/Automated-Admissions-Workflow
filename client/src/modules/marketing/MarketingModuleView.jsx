@@ -153,9 +153,34 @@ export function MarketingModuleView() {
     }
   }, [activeTab, leadsPage, leadCampaignFilter, leadStatusFilter, leadStateFilter]);
 
-  async function loadCampaigns() {
-    setLoading(true);
-    setError('');
+  // Keep shared campaign and lead state current while this workspace is open.
+  // Poll only the visible data view so background tabs do not make unnecessary requests.
+  useEffect(() => {
+    let inFlight = false;
+    const refreshVisibleData = async () => {
+      if (document.visibilityState !== 'visible' || inFlight) return;
+      inFlight = true;
+      try {
+        if (activeTab === 'campaigns') await loadCampaigns(true);
+        if (activeTab === 'leads') await loadLeads(true);
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const interval = setInterval(refreshVisibleData, 5000);
+    document.addEventListener('visibilitychange', refreshVisibleData);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', refreshVisibleData);
+    };
+  }, [activeTab, leadsPage, leadCampaignFilter, leadStatusFilter, leadStateFilter, leadSearch]);
+
+  async function loadCampaigns(silent = false) {
+    if (!silent) {
+      setLoading(true);
+      setError('');
+    }
     try {
       const data = await marketingApi.listCampaigns();
       setCampaigns(data || []);
@@ -166,15 +191,17 @@ export function MarketingModuleView() {
         setSingleCampaignId(data[0].id);
       }
     } catch (err) {
-      setError(formatUserError(err, 'Could not load marketing campaigns.'));
+      if (!silent) setError(formatUserError(err, 'Could not load marketing campaigns.'));
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }
 
-  async function loadLeads() {
-    setLeadsLoading(true);
-    setError('');
+  async function loadLeads(silent = false) {
+    if (!silent) {
+      setLeadsLoading(true);
+      setError('');
+    }
     try {
       const data = await marketingApi.listLeads({
         campaignId: leadCampaignFilter || undefined,
@@ -188,9 +215,9 @@ export function MarketingModuleView() {
       setLeadsTotal(data.total || 0);
       setLeadsSummary(data.summary || { total: 0, qualified: 0, pending: 0, ineligible: 0 });
     } catch (err) {
-      setError(formatUserError(err, 'Could not load student leads.'));
+      if (!silent) setError(formatUserError(err, 'Could not load student leads.'));
     } finally {
-      setLeadsLoading(false);
+      if (!silent) setLeadsLoading(false);
     }
   }
 
@@ -988,7 +1015,7 @@ export function MarketingModuleView() {
                           </td>
                           <td className="px-4 py-2.5">
                             <StatusBadge tone={['VALID', 'AWAITING_CNIC'].includes(r.status) ? 'success' : 'danger'}>
-                              {r.status === 'VALID' ? 'Ready' : r.status === 'AWAITING_CNIC' ? 'Bot must collect CNIC' : r.status === 'DUPLICATE_IN_DB' ? 'Already in Database' : r.status === 'INVALID_CNIC' ? 'Invalid CNIC' : 'Check number'}
+                              {r.status === 'VALID' ? 'Ready' : r.status === 'AWAITING_CNIC' ? 'Bot must collect CNIC' : r.status === 'DUPLICATE_IN_DB' ? 'Already registered' : r.status === 'DUPLICATE_CNIC_IN_FILE' ? 'Duplicate CNIC in file' : r.status === 'INVALID_CNIC' ? 'Invalid CNIC' : 'Check number'}
                             </StatusBadge>
                           </td>
                         </tr>

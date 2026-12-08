@@ -70,32 +70,10 @@ registerJobHandler(EVENT_TYPES.CANDIDATE_VERIFIED, async (payload) => {
 });
 
 // Module 3 Intake Token Expiration Reminder Worker (Runs every 15 minutes)
-const reminderCron = cron.schedule('*/15 * * * *', async () => {
-  try {
-    const result = await ExpirationReminderService.processExpiringTokens({ windowHours: 12 });
-    if (result.reminded > 0) {
-      console.info(`[Intake Reminder Cron] Dispatched ${result.reminded} WhatsApp expiration reminder(s) for impending deadlines.`);
-    }
-  } catch (error) {
-    console.error('[Intake Reminder Cron] Scheduled check failed:', error);
-  }
-});
-
 const app = createApp();
-const stopOutboxWorker = startOutboxWorker({ intervalMs: 1000 });
-
-// Ensure database schema has all latest columns on boot
-ensureDatabaseMigrations().catch((err) => {
-  console.warn('[Startup Migration] Schema migration deferred:', err.message);
-});
-
-const server = app.listen(config.PORT, () => {
-  console.info(`SE Admissions API listening on port ${config.PORT}`);
-  // Start WhatsApp Manager background service
-  WhatsAppManager.startSocket().catch((err) => {
-    console.warn('[WhatsApp Service] Background start deferred:', err.message);
-  });
-});
+let reminderCron = null;
+let stopOutboxWorker = async () => {};
+let server = null;
 
 let shuttingDown = false;
 async function shutdown(signal) {
@@ -103,13 +81,47 @@ async function shutdown(signal) {
   shuttingDown = true;
   console.info(`${signal} received; shutting down gracefully.`);
   if (reminderCron) reminderCron.stop();
-  server.close(async (error) => {
+  const finishShutdown = async (error) => {
     await stopOutboxWorker();
     try { await WhatsAppManager.stop(); } catch (stopError) { console.error('WhatsApp shutdown failed:', stopError); }
     try { await closePool(); } catch (closeError) { console.error('Database pool shutdown failed:', closeError); }
     if (error) { console.error('HTTP server shutdown failed:', error); process.exitCode = 1; }
-  });
+  };
+  if (server) server.close((error) => { void finishShutdown(error); });
+  else void finishShutdown();
   setTimeout(() => { console.error('Graceful shutdown timed out.'); process.exit(1); }, 10_000).unref();
 }
 process.once('SIGTERM', () => shutdown('SIGTERM'));
 process.once('SIGINT', () => shutdown('SIGINT'));
+
+async function startServer() {
+  // Complete compatibility checks before accepting traffic so requests never race schema setup.
+  await ensureDatabaseMigrations();
+
+  stopOutboxWorker = startOutboxWorker({ intervalMs: 1000 });
+  reminderCron = cron.schedule('*/15 * * * *', async () => {
+    try {
+      const result = await ExpirationReminderService.processExpiringTokens({ windowHours: 12 });
+      if (result.reminded > 0) {
+        console.info(`[Intake Reminder Cron] Dispatched ${result.reminded} WhatsApp expiration reminder(s) for impending deadlines.`);
+      }
+    } catch (error) {
+      console.error('[Intake Reminder Cron] Scheduled check failed:', error);
+    }
+  });
+
+  server = app.listen(config.PORT, () => {
+    console.info(`SE Admissions API listening on port ${config.PORT}`);
+    WhatsAppManager.startSocket().catch((err) => {
+      console.warn('[WhatsApp Service] Background start deferred:', err.message);
+    });
+  });
+}
+
+startServer().catch(async (error) => {
+  console.error('[Startup] Admissions API could not start:', error);
+  process.exitCode = 1;
+  await stopOutboxWorker();
+  try { await WhatsAppManager.stop(); } catch (stopError) { console.error('WhatsApp shutdown failed:', stopError); }
+  try { await closePool(); } catch (closeError) { console.error('Database pool shutdown failed:', closeError); }
+});

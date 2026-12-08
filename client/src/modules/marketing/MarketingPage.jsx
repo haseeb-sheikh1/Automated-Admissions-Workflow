@@ -351,7 +351,7 @@ export function MarketingPage() {
                           background: r.status === 'VALID' ? '#065f46' : '#7f1d1d',
                           color: r.status === 'VALID' ? '#34d399' : '#fca5a5',
                         }}>
-                          {r.status}
+                          {r.status === 'DUPLICATE_IN_DB' ? 'Already registered' : r.status === 'DUPLICATE_CNIC_IN_FILE' ? 'Duplicate CNIC in file' : r.status}
                         </span>
                       </td>
                     </tr>

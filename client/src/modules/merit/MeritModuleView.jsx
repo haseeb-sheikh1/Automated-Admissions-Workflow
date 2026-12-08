@@ -29,6 +29,7 @@ import { marketingApi } from '../marketing/marketingApi.js';
 export function MeritModuleView() {
   const { user } = useAuth();
   const [activeTab, setActiveTab] = useState('calculations'); // 'calculations' | 'seet' | 'policies' | 'snapshots'
+  const [verificationChanged, setVerificationChanged] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
@@ -108,6 +109,33 @@ export function MeritModuleView() {
   }, []);
 
   useEffect(() => {
+    let channel;
+    try {
+      channel = new BroadcastChannel('adm_verification');
+      channel.onmessage = (event) => {
+        const type = event.data?.type;
+        if (type === 'DOCUMENTS_VERIFIED' || type === 'DOCUMENTS_SUBMITTED' || type === 'STATUS_UPDATED') {
+          setVerificationChanged(true);
+        }
+      };
+    } catch (_) {}
+    function onStorage(event) {
+      if (event.key !== 'adm_verification_event' || !event.newValue) return;
+      try {
+        const type = JSON.parse(event.newValue)?.type;
+        if (type === 'DOCUMENTS_VERIFIED' || type === 'DOCUMENTS_SUBMITTED' || type === 'STATUS_UPDATED') {
+          setVerificationChanged(true);
+        }
+      } catch (_) {}
+    }
+    window.addEventListener('storage', onStorage);
+    return () => {
+      channel?.close();
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
+
+  useEffect(() => {
     if (showNotifyModal) {
       marketingApi.getWhatsAppStatus().then(setWaStatus).catch(() => null);
     }
@@ -184,6 +212,7 @@ export function MeritModuleView() {
       });
       setCurrentSnapshotId(null);
       setIsLocked(false);
+      setVerificationChanged(false);
       setSuccess('Calculated live preview based on verified candidates.');
     } catch (err) {
       setError(formatUserError(err, 'Dry-run calculation failed.'));
@@ -689,6 +718,15 @@ export function MeritModuleView() {
       {/* ==================================================================== */}
       {activeTab === 'calculations' && (
         <div className="space-y-5">
+          {verificationChanged && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-xs text-blue-900" role="status">
+              <span>Verification data changed in another admissions view. Refresh Live Preview to include the latest applicant states.</span>
+              <Button variant="subtle" size="sm" onClick={runDryRunCalculation} disabled={calculating} className="border border-blue-200 bg-white text-blue-800">
+                <IconRefresh className={`size-3.5 ${calculating ? 'animate-spin' : ''}`} />
+                Refresh Live Preview
+              </Button>
+            </div>
+          )}
           <section className="min-w-0 overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-xs">
             {/* Academic Panel Header */}
             <div className="border-b border-slate-200 bg-slate-50/75 px-6 py-4">

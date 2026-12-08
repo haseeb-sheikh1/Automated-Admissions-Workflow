@@ -92,6 +92,7 @@ export async function parseAndPreviewLeads(inputSource, { previewLimit = 10, dbC
   let invalidCnicCount = 0;
   let duplicateCount = 0;
   const seenInFile = new Set();
+  const seenCnicsInFile = new Set();
   const validLeads = [];
   const previewRows = [];
 
@@ -188,6 +189,28 @@ export async function parseAndPreviewLeads(inputSource, { previewLimit = 10, dbC
     }
     seenInFile.add(normalizedPhone);
 
+    if (normalizedCnic && seenCnicsInFile.has(normalizedCnic)) {
+      duplicateCount++;
+      if (previewRows.length < previewLimit) {
+        previewRows.push({
+          fullName: rawName,
+          fatherName: rawFather || null,
+          phoneRaw: rawPhone,
+          phoneNormalized: normalizedPhone,
+          cnic: normalizedCnic,
+          email: rawEmail || null,
+          city: rawCity,
+          priorDegree: rawDegree,
+          fscMarks: parsedMarks,
+          hasMaths: parsedMaths,
+          eligibleFor: rawProgram || null,
+          status: 'DUPLICATE_CNIC_IN_FILE',
+        });
+      }
+      continue;
+    }
+    if (normalizedCnic) seenCnicsInFile.add(normalizedCnic);
+
     const leadItem = {
       fullName: rawName,
       fatherName: rawFather || null,
@@ -215,6 +238,7 @@ export async function parseAndPreviewLeads(inputSource, { previewLimit = 10, dbC
     // Chunk query in batches of 500 for SQL safety
     const chunkSize = 500;
     const existingPhones = new Set();
+    const existingCnics = new Set();
 
     for (let i = 0; i < phonesToCheck.length; i += chunkSize) {
       const slice = phonesToCheck.slice(i, i + chunkSize);
@@ -238,15 +262,46 @@ export async function parseAndPreviewLeads(inputSource, { previewLimit = 10, dbC
       }
     }
 
+    const cnicsToCheck = [...new Set(validLeads.map((l) => l.cnic).filter(Boolean))];
+    for (let i = 0; i < cnicsToCheck.length; i += chunkSize) {
+      const slice = cnicsToCheck.slice(i, i + chunkSize);
+      const placeholders = slice.map(() => '?').join(',');
+      const [leadRows] = await dbConnection.query(
+        `SELECT cnic FROM mkt_leads
+          WHERE REPLACE(REPLACE(cnic, '-', ''), ' ', '') IN (${placeholders})`,
+        slice
+      );
+      for (const row of leadRows) {
+        const normalized = normalizePakistaniCnic(row.cnic);
+        if (normalized) existingCnics.add(normalized);
+      }
+      try {
+        const [studentRows] = await dbConnection.query(
+          `SELECT cnic FROM adm_students
+            WHERE REPLACE(REPLACE(cnic, '-', ''), ' ', '') IN (${placeholders})`,
+          slice
+        );
+        for (const row of studentRows) {
+          const normalized = normalizePakistaniCnic(row.cnic);
+          if (normalized) existingCnics.add(normalized);
+        }
+      } catch {
+        // Non-blocking if adm_students is not populated in mock DB fixtures
+      }
+    }
+
     // Adjust counts and statuses
     for (let i = 0; i < validLeads.length; i++) {
-      if (existingPhones.has(validLeads[i].phoneNormalized)) {
+      if (existingPhones.has(validLeads[i].phoneNormalized) || (validLeads[i].cnic && existingCnics.has(validLeads[i].cnic))) {
         validLeads[i].status = 'DUPLICATE_IN_DB';
         duplicateCount++;
       }
     }
     for (const preview of previewRows) {
-      if (preview.phoneNormalized && existingPhones.has(preview.phoneNormalized)) {
+      if (
+        (preview.phoneNormalized && existingPhones.has(preview.phoneNormalized)) ||
+        (preview.cnic && existingCnics.has(normalizePakistaniCnic(preview.cnic)))
+      ) {
         preview.status = 'DUPLICATE_IN_DB';
       }
     }

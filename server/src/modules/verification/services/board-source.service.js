@@ -317,47 +317,83 @@ export class BoardSourceService {
       await StorageService.deleteFile(oldSource.storage_key, oldSource.storage_provider).catch((error) => console.error('Could not remove replaced board gazette:', error.message));
     }
 
+    let rescan = null;
     if (sourceType === 'GAZETTE') {
-      this.triggerAutoVerificationForGazette({ examLevel: level, actorId, db }).catch((err) =>
-        console.warn('[Gazette Auto-Verification] Error triggering scan:', err.message)
-      );
+      try {
+        rescan = await this.triggerAutoVerificationForGazette({ examLevel: level, actorId, db });
+      } catch (err) {
+        console.warn('[Gazette Auto-Verification] Error triggering scan:', err.message);
+        rescan = { status: 'FAILED', error: err.message };
+      }
     }
 
-    return { success: true };
+    return { success: true, rescan };
   }
 
   /**
-   * Auto-scan all pending or manual-review candidate marksheets matching a newly uploaded or updated gazette
+   * Recheck earlier unreviewed marksheets that were blocked because no matching gazette was available.
    */
   static async triggerAutoVerificationForGazette({ examLevel, actorId, db = pool }) {
-    try {
-      const targetDocTypes = examLevel === 'SSC' ? ['MATRIC_MARKSHEET']
-        : examLevel === 'HSSC' ? ['FSC_MARKSHEET']
+    const targetDocTypes = examLevel === 'SSC' ? ['MATRIC_MARKSHEET']
+      : examLevel === 'HSSC' ? ['FSC_MARKSHEET']
         : ['FSC_MARKSHEET', 'MATRIC_MARKSHEET'];
 
-      const placeholders = targetDocTypes.map(() => '?').join(',');
-      const [docs] = await db.query(
-        `SELECT d.id, d.student_id, d.doc_type, d.extracted_data
-           FROM adm_student_documents d
-          WHERE d.doc_type IN (${placeholders})
-            AND d.verification_status NOT IN ('MATCHED', 'PORTAL_VERIFIED')`,
-        targetDocTypes
-      );
+    const placeholders = targetDocTypes.map(() => '?').join(',');
+    const [docs] = await db.query(
+      `SELECT d.id, d.student_id, d.doc_type, d.extracted_data, d.portal_verification_data,
+              d.verification_status, d.review_notes, d.reviewed_at
+         FROM adm_student_documents d
+        WHERE d.doc_type IN (${placeholders})
+          AND d.extracted_data IS NOT NULL
+          AND d.verification_status <> 'OCR_PROCESSING'`,
+      targetDocTypes,
+    );
 
-      const { AdmissionIntakeService } = await import('./admission-intake.service.js');
-      for (const doc of docs) {
-        const extracted = typeof doc.extracted_data === 'string' ? JSON.parse(doc.extracted_data) : (doc.extracted_data || {});
-        if (extracted?.rollNumber) {
-          await AdmissionIntakeService.searchGazetteForDocument({
-            documentId: doc.id,
-            actorId: actorId || null,
-            db,
-          }).catch((err) => console.warn(`[Gazette Auto-Verification] Error on doc ${doc.id}:`, err.message));
-        }
+    const priorNoGazetteStatuses = new Set(['NO_SOURCE_CONFIGURED', 'NO_OFFICIAL_RESULT_MATCH', 'GAZETTE_ROLL_NOT_FOUND', 'GAZETTE_NOT_FOUND']);
+    const missingGazetteNote = /gazette.{0,80}(not available|not configured|not uploaded|missing|upload)|upload.{0,80}gazette|no official board gazette|matching official board gazette/i;
+    const eligibleDocs = docs.filter((doc) => {
+      const portal = typeof doc.portal_verification_data === 'string'
+        ? (() => { try { return JSON.parse(doc.portal_verification_data); } catch { return null; } })()
+        : doc.portal_verification_data;
+      const reason = `${portal?.reason || ''} ${doc.review_notes || ''}`;
+      return priorNoGazetteStatuses.has(portal?.status)
+        || missingGazetteNote.test(reason)
+        // Older records may have a manual-review state but no saved portal result.
+        || (!portal && doc.verification_status === 'MANUAL_REVIEW');
+    });
+
+    const summary = { status: 'COMPLETED', candidates: eligibleDocs.length, scanned: 0, matchesFound: 0, noMatch: 0, skipped: 0, errors: 0 };
+    const { AdmissionIntakeService } = await import('./admission-intake.service.js');
+    for (const doc of eligibleDocs) {
+      let extracted;
+      try {
+        extracted = typeof doc.extracted_data === 'string' ? JSON.parse(doc.extracted_data) : (doc.extracted_data || {});
+      } catch (err) {
+        summary.errors += 1;
+        console.warn(`[Gazette Auto-Verification] Could not read OCR data for doc ${doc.id}:`, err.message);
+        continue;
       }
-    } catch (err) {
-      console.warn('[Gazette Auto-Verification] Failed to scan candidate marksheets:', err.message);
+      if (!extracted?.rollNumber) {
+        summary.skipped += 1;
+        continue;
+      }
+      try {
+        const result = await AdmissionIntakeService.searchGazetteForDocument({
+          documentId: doc.id,
+          actorId: actorId || null,
+          preserveExistingVerification: Boolean(doc.reviewed_at)
+            || ['MATCHED', 'PORTAL_VERIFIED', 'REJECTED'].includes(doc.verification_status),
+          db,
+        });
+        summary.scanned += 1;
+        if (result.portalVerification?.sourceType === 'GAZETTE' && result.portalVerification?.isVerified === true) summary.matchesFound += 1;
+        else summary.noMatch += 1;
+      } catch (err) {
+        summary.errors += 1;
+        console.warn(`[Gazette Auto-Verification] Error on doc ${doc.id}:`, err.message);
+      }
     }
+    return summary;
   }
 
   static async activate(id, actorId, db = pool) {
@@ -366,9 +402,14 @@ export class BoardSourceService {
 
     const [rows] = await db.execute(`SELECT exam_level, source_type FROM adm_board_sources WHERE id = ?`, [id]);
     if (rows.length && rows[0].source_type === 'GAZETTE') {
-      this.triggerAutoVerificationForGazette({ examLevel: rows[0].exam_level, actorId, db }).catch((err) =>
-        console.warn('[Gazette Auto-Verification] Error triggering scan on activation:', err.message)
-      );
+      let rescan;
+      try {
+        rescan = await this.triggerAutoVerificationForGazette({ examLevel: rows[0].exam_level, actorId, db });
+      } catch (err) {
+        console.warn('[Gazette Auto-Verification] Error triggering scan on activation:', err.message);
+        rescan = { status: 'FAILED', error: err.message };
+      }
+      return { success: true, rescan };
     }
     return { success: true };
   }

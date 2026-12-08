@@ -74,6 +74,14 @@ export function StudentDossierView({ studentId, onBack, onActionComplete }) {
     } catch (_) {}
   }
 
+  function broadcastVerificationUpdate(targetStudentId) {
+    try {
+      const payload = { type: 'STATUS_UPDATED', studentId: targetStudentId || studentId, timestamp: Date.now() };
+      localStorage.setItem('adm_verification_event', JSON.stringify(payload));
+      new BroadcastChannel('adm_verification').postMessage(payload);
+    } catch (_) {}
+  }
+
   function handleBack(preferredFilter) {
     const target = preferredFilter !== undefined ? preferredFilter : (isCandidateOverallVerified ? 'VERIFIED' : undefined);
     onBack?.(target);
@@ -235,6 +243,30 @@ export function StudentDossierView({ studentId, onBack, onActionComplete }) {
     setManualUploads([{ id: Date.now(), docType: 'FSC_MARKSHEET', file: null }]);
   }, [studentId]);
 
+  useEffect(() => {
+    let channel;
+    try {
+      channel = new BroadcastChannel('adm_verification');
+      channel.onmessage = (event) => {
+        if (event.data?.type === 'STATUS_UPDATED' || event.data?.type === 'DOCUMENTS_VERIFIED') {
+          void loadDossier(true);
+        }
+      };
+    } catch (_) {}
+    function handleStorage(event) {
+      if (event.key !== 'adm_verification_event' || !event.newValue) return;
+      try {
+        const type = JSON.parse(event.newValue)?.type;
+        if (type === 'STATUS_UPDATED' || type === 'DOCUMENTS_VERIFIED') void loadDossier(true);
+      } catch (_) {}
+    }
+    window.addEventListener('storage', handleStorage);
+    return () => {
+      channel?.close();
+      window.removeEventListener('storage', handleStorage);
+    };
+  }, [studentId]);
+
   // Auto-poll if any document is still in PENDING or OCR_PROCESSING state
   useEffect(() => {
     if (!dossier?.documents) return;
@@ -280,7 +312,7 @@ export function StudentDossierView({ studentId, onBack, onActionComplete }) {
           const isVerified = result?.overall_status === 'VERIFIED';
           if (isVerified) {
             broadcastVerificationSuccess(studentId);
-          }
+          } else broadcastVerificationUpdate(studentId);
           onActionComplete?.(result);
           handleBack(isVerified ? 'VERIFIED' : undefined);
         } catch (err) {
@@ -311,7 +343,7 @@ export function StudentDossierView({ studentId, onBack, onActionComplete }) {
       const isVerified = result?.overall_status === 'VERIFIED';
       if (isVerified) {
         broadcastVerificationSuccess(studentId);
-      }
+      } else broadcastVerificationUpdate(studentId);
       onActionComplete?.(result);
       handleBack(isVerified ? 'VERIFIED' : undefined);
     } catch (err) {
@@ -351,7 +383,7 @@ export function StudentDossierView({ studentId, onBack, onActionComplete }) {
           const isVerified = result?.overall_status === 'VERIFIED';
           if (isVerified) {
             broadcastVerificationSuccess(studentId);
-          }
+          } else broadcastVerificationUpdate(studentId);
           setNotice({
             type: 'success',
             message: `${label} Marks Updated to ${marks} / 1100`,
@@ -398,6 +430,7 @@ export function StudentDossierView({ studentId, onBack, onActionComplete }) {
             reviewMethod,
             notes: reason,
           });
+          broadcastVerificationUpdate(studentId);
           onActionComplete?.();
           onBack?.();
         } catch (err) {
@@ -438,6 +471,7 @@ export function StudentDossierView({ studentId, onBack, onActionComplete }) {
             reviewMethod,
             discrepancyReason: discrepancyReason.trim(),
           });
+          broadcastVerificationUpdate(studentId);
           onActionComplete?.();
           onBack?.();
         } catch (err) {
@@ -454,14 +488,15 @@ export function StudentDossierView({ studentId, onBack, onActionComplete }) {
   const selectedDocument =
     documents.find((doc) => String(doc.document_id) === String(selectedDocumentId)) || documents[0];
 
-  async function openGazette(sourceId) {
+  async function openGazette(sourceId, searchText = '') {
     const tab = window.open('about:blank', '_blank');
     if (tab) tab.opener = null;
     try {
       const file = await verificationApi.downloadBoardGazette(sourceId);
       const url = URL.createObjectURL(file);
-      if (tab) tab.location.href = url;
-      else window.location.assign(url);
+      const pdfUrl = searchText ? `${url}#search=${encodeURIComponent(searchText)}` : url;
+      if (tab) tab.location.href = pdfUrl;
+      else window.location.assign(pdfUrl);
       window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
     } catch (error) {
       tab?.close();
@@ -495,6 +530,8 @@ export function StudentDossierView({ studentId, onBack, onActionComplete }) {
       : activeDoc?.extracted_data) ||
     {};
   const portal = activeDoc?.portalVerificationData || {};
+  const matchedGazetteSourceId = portal.boardSourceId || activeDoc?.boardSource?.id;
+  const matchedGazetteFilename = portal.gazetteFilename || activeDoc?.boardSource?.gazetteFilename;
   const isPending =
     activeDoc?.verification_status === 'PENDING' || activeDoc?.verification_status === 'OCR_PROCESSING';
   const isFsc = activeDoc?.doc_type === 'FSC_MARKSHEET';
@@ -524,6 +561,29 @@ export function StudentDossierView({ studentId, onBack, onActionComplete }) {
       .map((d) => d.doc_type)
   );
   const isCandidateOverallVerified = student?.overall_status === 'VERIFIED';
+
+  function openDocumentEvidence(docType) {
+    const candidates = documents.filter((doc) => doc.doc_type === docType);
+    const targetDoc = [...candidates].reverse().find(
+      (doc) => doc.verification_status === 'MATCHED' || doc.verification_status === 'PORTAL_VERIFIED'
+    ) || candidates.at(-1);
+    if (!targetDoc) return;
+    setSelectedDocumentId(String(targetDoc.document_id));
+    void openStudentDocument(targetDoc.document_id);
+    window.setTimeout(() => {
+      document.getElementById('document-evidence-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 0);
+  }
+
+  function selectEvidenceDocument(documentId) {
+    setSelectedDocumentId(String(documentId));
+    setShowSubjects(false);
+    setShowMoreOcr(false);
+    setShowRawSnippet(false);
+    window.setTimeout(() => {
+      document.getElementById('active-document-ocr')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, 0);
+  }
 
   return (
     <div className="space-y-6">
@@ -767,19 +827,25 @@ export function StudentDossierView({ studentId, onBack, onActionComplete }) {
                 </span>
                 {mandatoryDocsConfig.map((m) => {
                   const isDone = matchedDocTypes.has(m.type);
+                  const hasDocument = documents.some((doc) => doc.doc_type === m.type);
                   return (
-                    <span
+                    <button
                       key={m.type}
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold border ${
+                      type="button"
+                      disabled={!hasDocument}
+                      onClick={() => openDocumentEvidence(m.type)}
+                      title={hasDocument ? `Open the ${m.label} match details and uploaded page` : `${m.label} has not been uploaded`}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold border transition disabled:cursor-default ${
                         isDone
-                          ? 'border-emerald-200 bg-emerald-50/60 text-emerald-800'
-                          : 'border-amber-200 bg-amber-50/60 text-amber-800'
+                          ? 'border-emerald-200 bg-emerald-50/60 text-emerald-800 hover:bg-emerald-100'
+                          : 'border-amber-200 bg-amber-50/60 text-amber-800 hover:bg-amber-100'
                       }`}
                     >
                       <span className={`size-1.5 rounded-full ${isDone ? 'bg-emerald-500' : 'bg-amber-500'}`} />
                       <span>{m.label}</span>
                       <span className="text-[10px] opacity-75">({isDone ? 'Verified' : 'Pending'})</span>
-                    </span>
+                      {hasDocument && <span className="text-[10px] font-bold underline underline-offset-2">View page</span>}
+                    </button>
                   );
                 })}
               </div>
@@ -858,8 +924,11 @@ export function StudentDossierView({ studentId, onBack, onActionComplete }) {
           )}
 
           {/* Section 3: Document Switcher Tabs & Active Document View */}
-          <div className="rounded-2xl border border-slate-200 bg-white shadow-xs overflow-hidden">
+          <div id="document-evidence-panel" className="scroll-mt-4 rounded-2xl border border-slate-200 bg-white shadow-xs overflow-hidden">
             {/* Horizontal Document Switcher Tabs */}
+            <div className="border-b border-slate-200 bg-white px-4 pt-3 text-[11px] text-slate-500">
+              Select a document to inspect its match details and open the uploaded page.
+            </div>
             <div className="flex items-center gap-1.5 overflow-x-auto p-2 bg-slate-50/80 border-b border-slate-200 scrollbar-none">
               {documents.length === 0 ? (
                 <p className="text-xs text-slate-400 p-2">No documents uploaded yet by this candidate.</p>
@@ -874,12 +943,8 @@ export function StudentDossierView({ studentId, onBack, onActionComplete }) {
                     <button
                       key={doc.document_id}
                       type="button"
-                      onClick={() => {
-                        setSelectedDocumentId(String(doc.document_id));
-                        setShowSubjects(false);
-                        setShowMoreOcr(false);
-                        setShowRawSnippet(false);
-                      }}
+                      onClick={() => selectEvidenceDocument(doc.document_id)}
+                      aria-pressed={isSelected}
                       className={`flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-xl transition cursor-pointer shrink-0 ${
                         isSelected
                           ? 'bg-white text-blue-700 font-bold shadow-xs border border-slate-200'
@@ -980,7 +1045,7 @@ export function StudentDossierView({ studentId, onBack, onActionComplete }) {
                 {/* Side-by-Side Comparison Columns */}
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
                   {/* Left Column: OCR Extracted Transcript */}
-                  <div className="rounded-xl border border-slate-200 bg-slate-50/50 p-4 space-y-2.5">
+                  <div id="active-document-ocr" className="scroll-mt-24 rounded-xl border border-slate-200 bg-slate-50/50 p-4 space-y-2.5">
                     <div className="flex items-center justify-between border-b border-slate-200/80 pb-2">
                       <span className="font-bold text-slate-800 text-xs">AI OCR Extracted Data</span>
                       {ocr.source && (
@@ -1155,8 +1220,22 @@ export function StudentDossierView({ studentId, onBack, onActionComplete }) {
                             >
                               {searchingGazetteDocId === activeDoc.document_id
                                 ? 'Scanning official archives...'
-                                : 'Check Official Gazettes & Portals'}
+                                : 'Search Active Gazettes Again'}
                             </button>
+                          </div>
+                        )}
+
+                        {Array.isArray(portal.searchedSources) && portal.searchedSources.some((source) => source.sourceType === 'GAZETTE') && (
+                          <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-[11px] space-y-1.5">
+                            <div className="font-semibold text-slate-700">Gazettes checked in the latest search:</div>
+                            {portal.searchedSources.filter((source) => source.sourceType === 'GAZETTE').map((source, index) => (
+                              <div key={`${source.sourceId || source.sourceLabel || 'gazette'}-${index}`} className="flex items-center justify-between gap-2">
+                                <span className="truncate text-slate-600">{source.sourceLabel || 'Official gazette'}</span>
+                                <span className={`shrink-0 font-semibold ${source.status === 'GAZETTE_MATCHED' ? 'text-emerald-700' : 'text-amber-700'}`}>
+                                  {String(source.status || 'CHECKED').replace(/_/g, ' ')}
+                                </span>
+                              </div>
+                            ))}
                           </div>
                         )}
 
@@ -1203,7 +1282,16 @@ export function StudentDossierView({ studentId, onBack, onActionComplete }) {
                           </div>
                         )}
 
-                        {activeDoc.boardSource?.sourceType === 'GAZETTE' && (
+                        {portal.sourceType === 'GAZETTE' && matchedGazetteSourceId ? (
+                          <button
+                            type="button"
+                            onClick={() => openGazette(matchedGazetteSourceId, ocr.rollNumber)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-white px-3 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 cursor-pointer"
+                          >
+                            <IconEye className="size-3.5" />
+                            <span>Open matched gazette{matchedGazetteFilename ? `: ${matchedGazetteFilename}` : ''}</span>
+                          </button>
+                        ) : activeDoc.boardSource?.sourceType === 'GAZETTE' && (
                           <button
                             type="button"
                             onClick={() => openGazette(activeDoc.boardSource.id)}

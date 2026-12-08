@@ -177,18 +177,37 @@ export function BoardSourcesPanel() {
     if (form.gazette) body.set('gazette', form.gazette);
 
     try {
-      await verificationApi.saveBoardSource(body);
-      setMessage({
-        type: 'success',
-        text: `Official board ${form.sourceType === 'GAZETTE' ? 'gazette' : 'source'} saved successfully.`,
-      });
+      const saved = await verificationApi.saveBoardSource(body);
+      const rescanText = describeGazetteRescan(saved?.rescan);
+      const successText = `Official board ${form.sourceType === 'GAZETTE' ? 'gazette' : 'source'} saved successfully.${rescanText}`;
+      if (saved?.rescan?.scanned > 0) broadcastVerificationRefresh();
       handleResetForm();
+      setMessage({ type: 'success', text: successText });
       await loadSources();
     } catch (error) {
       setMessage({ type: 'error', text: error.message || 'Could not save this board source.' });
     } finally {
       setSaving(false);
     }
+  }
+
+  function describeGazetteRescan(rescan) {
+    if (!rescan) return '';
+    if (rescan.status === 'FAILED') {
+      return ` The gazette was saved, but the automatic document recheck could not complete. ${rescan.error || 'Please activate the gazette again to retry.'}`;
+    }
+    if (!rescan.candidates) return ' No earlier marksheets with a missing-gazette result were waiting for this exam level.';
+    return ` Rechecked ${rescan.scanned} earlier marksheet(s): ${rescan.matchesFound} gazette match(es), ${rescan.noMatch} with no confirmed match, ${rescan.skipped} skipped, ${rescan.errors} error(s). Open the review queue to see updated candidate states.`;
+  }
+
+  function broadcastVerificationRefresh() {
+    const payload = { type: 'STATUS_UPDATED', timestamp: Date.now() };
+    try {
+      localStorage.setItem('adm_verification_event', JSON.stringify(payload));
+      const channel = new BroadcastChannel('adm_verification');
+      channel.postMessage(payload);
+      channel.close();
+    } catch (_) {}
   }
 
   function handleDeactivateClick(source) {
@@ -201,9 +220,10 @@ export function BoardSourcesPanel() {
 
   async function handleActivate(source) {
     try {
-      await verificationApi.activateBoardSource(source.id);
+      const activated = await verificationApi.activateBoardSource(source.id);
+      if (activated?.rescan?.scanned > 0) broadcastVerificationRefresh();
       await loadSources();
-      setMessage({ type: 'success', text: `Activated ${source.board_name} source.` });
+      setMessage({ type: 'success', text: `Activated ${source.board_name} source.${describeGazetteRescan(activated?.rescan)}` });
     } catch (error) {
       setMessage({ type: 'error', text: error.message || 'Could not activate this board source.' });
     }
@@ -650,7 +670,7 @@ export function BoardSourcesPanel() {
                 className="flex-1 bg-blue-700 hover:bg-blue-800 text-white font-semibold text-xs py-2 rounded-lg cursor-pointer shadow-xs"
               >
                 {saving
-                  ? 'Uploading & Indexing...'
+                  ? form.sourceType === 'GAZETTE' ? 'Uploading & Rechecking Documents...' : 'Saving Source...'
                   : editingId
                     ? 'Save Changes'
                     : form.sourceType === 'GAZETTE'

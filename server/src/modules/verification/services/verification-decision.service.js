@@ -383,6 +383,18 @@ export class VerificationDecisionService {
       });
     }
 
+    // Missing or inconclusive official sources are an admissions-side blocker,
+    // not an applicant upload error. Keep the document in staff review and do
+    // not send a replacement-link request until the needed gazette is available.
+    if (['NO_SOURCE_CONFIGURED', 'NO_OFFICIAL_RESULT_MATCH', 'GAZETTE_ROLL_NOT_FOUND'].includes(portalVerification?.status)) {
+      return this._handleManualReviewEscalation({
+        documentId,
+        student,
+        discrepancyReason: portalVerification.reason || 'The matching official board gazette is not available. Staff must upload the gazette to continue verification.',
+        connection,
+      });
+    }
+
     // =========================================================================
     // BRANCH C: ACADEMIC MARKSHEET (FSC / MATRIC) VERIFICATION
     // =========================================================================
@@ -707,6 +719,48 @@ export class VerificationDecisionService {
       return this._handleManualReviewEscalation({ documentId, student, discrepancyReason, connection });
     }
 
+    // A background re-check (for example after a gazette upload) may evaluate
+    // the same discrepancy more than once. Keep the existing upload window and
+    // avoid minting or sending another link for a document already covered by
+    // an active, unused token.
+    const [activeTokenRows] = await connection.execute(
+      `SELECT allowed_doc_types
+         FROM adm_intake_tokens
+        WHERE student_id = ?
+          AND is_revoked = FALSE
+          AND used_at IS NULL
+          AND expires_at > CURRENT_TIMESTAMP(3)
+        ORDER BY id DESC
+        FOR UPDATE`,
+      [student.id]
+    );
+    const hasActiveDocumentLink = activeTokenRows.some((row) => {
+      const allowedTypes = typeof row.allowed_doc_types === 'string'
+        ? JSON.parse(row.allowed_doc_types)
+        : row.allowed_doc_types;
+      return Array.isArray(allowedTypes) && allowedTypes.includes(docType);
+    });
+    if (hasActiveDocumentLink) {
+      await connection.execute(
+        `UPDATE adm_student_documents
+            SET verification_status = ?, review_notes = ?
+          WHERE id = ? AND student_id = ?`,
+        [DOCUMENT_VERIFICATION_STATUS.DISCREPANCY, discrepancyReason, documentId, student.id]
+      );
+      await connection.execute(
+        `UPDATE adm_students
+            SET overall_status = ?, verified_at = NULL, verified_by = NULL
+          WHERE id = ?`,
+        [STUDENT_OVERALL_STATUS.DOCS_REQUESTED, student.id]
+      );
+      return {
+        status: 'DISCREPANCY_LINK_ALREADY_ACTIVE',
+        attemptCount,
+        overallStatus: STUDENT_OVERALL_STATUS.DOCS_REQUESTED,
+        discrepancyReason,
+      };
+    }
+
     await connection.execute(
       `UPDATE adm_student_documents
           SET verification_status = ?, review_notes = ?
@@ -782,9 +836,9 @@ export class VerificationDecisionService {
   static async _handleManualReviewEscalation({ documentId, student, discrepancyReason, connection }) {
     await connection.execute(
       `UPDATE adm_student_documents
-          SET verification_status = ?
+          SET verification_status = ?, review_notes = ?
         WHERE id = ? AND student_id = ?`,
-      [DOCUMENT_VERIFICATION_STATUS.MANUAL_REVIEW, documentId, student.id]
+      [DOCUMENT_VERIFICATION_STATUS.MANUAL_REVIEW, discrepancyReason, documentId, student.id]
     );
 
     await connection.execute(

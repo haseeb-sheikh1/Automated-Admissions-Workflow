@@ -200,7 +200,7 @@ async function verifyAgainstConfiguredSources({ extracted, docType, db = pool })
       isVerified: false,
       status: 'GAZETTE_ROLL_NOT_FOUND',
       sourceType: 'GAZETTE',
-      reason: `Roll number ${extracted.rollNumber} was not found in official gazette "${gazetteLabel}" for ${extracted.boardName || 'the board'} (${expectedLevel} ${extracted.examYear || ''}). Manual review required.`,
+      reason: `Roll number ${extracted.rollNumber} was not found in official gazette "${gazetteLabel}" for ${extracted.boardName || 'the board'} (${expectedLevel} ${extracted.examYear || ''}). Manual review required. Staff should verify the board and year source and upload the matching gazette if it is missing.`,
       searchedSources,
     };
   }
@@ -1390,7 +1390,7 @@ export class AdmissionIntakeService {
               storage_provider, storage_key, gdrive_file_id, storage_state,
               ocr_raw_response, extracted_data, portal_verification_data,
               d.verification_status, d.verified_at, d.reviewed_at, d.review_method, d.review_notes,
-              d.reviewed_by, reviewer.display_name AS reviewed_by_name, d.created_at
+              d.reviewed_by, reviewer.display_name AS reviewed_by_name, d.created_at, d.updated_at
          FROM adm_student_documents d LEFT JOIN sys_users reviewer ON reviewer.id = d.reviewed_by
         WHERE d.student_id = ?
         ORDER BY d.id ASC`,
@@ -1569,7 +1569,7 @@ export class AdmissionIntakeService {
       }
 
       if (doc.extractedData) {
-        const ocrTime = doc.created_at ? new Date(new Date(doc.created_at).getTime() + 12000).toISOString() : new Date().toISOString();
+        const ocrTime = doc.updated_at || doc.created_at;
         const ext = doc.extractedData;
         events.push({
           id: `doc-ocr-${doc.document_id || doc.id}`,
@@ -1584,7 +1584,7 @@ export class AdmissionIntakeService {
 
       if (doc.portalVerificationData) {
         const pv = doc.portalVerificationData;
-        const pvTime = doc.created_at ? new Date(new Date(doc.created_at).getTime() + 18000).toISOString() : new Date().toISOString();
+        const pvTime = doc.updated_at || doc.created_at;
         if (pv.status === 'GAZETTE_VERIFIED') {
           events.push({
             id: `doc-gazette-${doc.document_id || doc.id}`,
@@ -1647,6 +1647,9 @@ export class AdmissionIntakeService {
           description: `Staff approved document #${log.entity_id}.`,
         });
       } else if (log.action === 'DOCUMENT_GAZETTE_SEARCH') {
+        const searchedSources = Array.isArray(after.searchedSources) ? after.searchedSources : [];
+        const gazetteMatch = searchedSources.find((source) => source.sourceType === 'GAZETTE' && source.status === 'GAZETTE_MATCHED');
+        const gazetteResultFound = Boolean(gazetteMatch || searchedSources.some((source) => source.sourceType === 'GAZETTE' && source.found));
         events.push({
           id: `audit-${log.id}`,
           timestamp: log.created_at,
@@ -1654,7 +1657,7 @@ export class AdmissionIntakeService {
           badge: 'Gazette Audit',
           badgeColor: 'blue',
           title: 'On-demand gazette search executed',
-          description: `Searched gazette for Roll #${after.rollNumber || ''}: ${after.gazetteFound ? `Match found (${after.boardMarks} marks)` : 'No match found'}.`,
+          description: `Searched gazette for Roll #${after.rollNumber || ''}: ${gazetteResultFound ? `a result was found${after.boardMarks !== null && after.boardMarks !== undefined ? ` (${after.boardMarks} marks)` : ''}${gazetteMatch?.sourceLabel ? ` in ${gazetteMatch.sourceLabel}` : ''}` : 'no result was found'}.`,
         });
       }
     }
@@ -2037,6 +2040,28 @@ export class AdmissionIntakeService {
       studentIds
     );
 
+    const [activeTokenRows] = await db.query(
+      `SELECT student_id, allowed_doc_types
+         FROM adm_intake_tokens
+        WHERE student_id IN (${studentIds.map(() => '?').join(',')})
+          AND is_revoked = FALSE
+          AND used_at IS NULL
+          AND expires_at > CURRENT_TIMESTAMP(3)
+        ORDER BY id DESC`,
+      studentIds
+    );
+
+    const activeLinksByStudent = {};
+    for (const token of activeTokenRows) {
+      if (!activeLinksByStudent[token.student_id]) activeLinksByStudent[token.student_id] = new Set();
+      const allowed = typeof token.allowed_doc_types === 'string'
+        ? JSON.parse(token.allowed_doc_types)
+        : token.allowed_doc_types;
+      if (Array.isArray(allowed)) {
+        for (const docType of allowed) activeLinksByStudent[token.student_id].add(docType);
+      }
+    }
+
     const docsByStudent = {};
     for (const d of docRows) {
       if (!docsByStudent[d.student_id]) docsByStudent[d.student_id] = {};
@@ -2060,7 +2085,7 @@ export class AdmissionIntakeService {
       }
 
       const studentDocs = docsByStudent[student.id] || {};
-      const missingDocs = MANDATORY_ADMISSION_DOCUMENTS.filter((docType) => {
+      const missingDocsBeforeActiveLinkFilter = MANDATORY_ADMISSION_DOCUMENTS.filter((docType) => {
         const doc = studentDocs[docType];
         // 1. Never uploaded -> missing
         if (!doc) return true;
@@ -2073,10 +2098,17 @@ export class AdmissionIntakeService {
         // 4. Currently submitted and under review -> not missing
         return false;
       });
+      const activeLinkDocs = activeLinksByStudent[student.id] || new Set();
+      const hasActiveLinkForMissingDocs = missingDocsBeforeActiveLinkFilter.some((docType) => activeLinkDocs.has(docType));
+      const missingDocs = missingDocsBeforeActiveLinkFilter.filter((docType) => !activeLinkDocs.has(docType));
 
       if (missingDocs.length === 0) {
         // All mandatory documents are already verified or under review
-        results.push({ studentId: student.id, name: student.full_name, status: 'SKIPPED_ALREADY_VERIFIED' });
+        results.push({
+          studentId: student.id,
+          name: student.full_name,
+          status: hasActiveLinkForMissingDocs ? 'SKIPPED_ACTIVE_LINK' : 'SKIPPED_ALREADY_VERIFIED',
+        });
         continue;
       }
 
@@ -2137,10 +2169,11 @@ export class AdmissionIntakeService {
   /**
    * On-demand gazette lookup for a candidate marksheet document
    */
-  static async searchGazetteForDocument({ documentId, actorId, db = pool }) {
+  static async searchGazetteForDocument({ documentId, actorId, preserveExistingVerification = false, db = pool }) {
     let decision = null;
     const [docs] = await db.query(
       `SELECT d.id, d.student_id, d.doc_type, d.extracted_data, d.portal_verification_data,
+              d.verification_status, d.reviewed_at,
               s.full_name, s.fsc_obtained_marks, s.matric_obtained_marks
          FROM adm_student_documents d
          JOIN adm_students s ON s.id = d.student_id
@@ -2165,15 +2198,23 @@ export class AdmissionIntakeService {
     const extractedForLookup = { ...extracted, candidateName: extracted.candidateName || doc.full_name };
     const portalResult = await verifyAgainstConfiguredSources({ extracted: extractedForLookup, docType: doc.doc_type, db });
 
-    const isMatching = portalResult.isVerified === true
-      && Number.isFinite(Number(portalResult.boardMarks))
-      && (
-        !Number.isFinite(Number(extracted.obtainedMarks)) ||
-        Number(portalResult.boardMarks) === Number(extracted.obtainedMarks) ||
-        Math.abs(Number(portalResult.boardMarks) - Number(extracted.obtainedMarks)) <= 2
-      );
+    const hasOfficialMarks = portalResult.boardMarks !== null
+      && portalResult.boardMarks !== undefined
+      && Number.isFinite(Number(portalResult.boardMarks));
 
-    if (isMatching) {
+    const keepExistingDecision = preserveExistingVerification
+      || Boolean(doc.reviewed_at)
+      || [DOCUMENT_VERIFICATION_STATUS.MATCHED, DOCUMENT_VERIFICATION_STATUS.PORTAL_VERIFIED, DOCUMENT_VERIFICATION_STATUS.REJECTED]
+        .includes(doc.verification_status);
+
+    if (keepExistingDecision) {
+      // Refresh gazette evidence without changing a staff decision or a document
+      // that was already matched before the source became available.
+      await db.execute(
+        `UPDATE adm_student_documents SET portal_verification_data = ? WHERE id = ?`,
+        [JSON.stringify(portalResult), documentId]
+      );
+    } else if (portalResult.isVerified === true || hasOfficialMarks) {
       await db.execute(
         `UPDATE adm_student_documents SET portal_verification_data = ? WHERE id = ?`,
         [JSON.stringify(portalResult), documentId]
@@ -2191,9 +2232,15 @@ export class AdmissionIntakeService {
       await db.execute(
         `UPDATE adm_student_documents
             SET portal_verification_data = ?,
-                verification_status = ?
+                verification_status = ?,
+                review_notes = ?
           WHERE id = ?`,
-        [JSON.stringify(portalResult), DOCUMENT_VERIFICATION_STATUS.MANUAL_REVIEW, documentId]
+        [
+          JSON.stringify(portalResult),
+          DOCUMENT_VERIFICATION_STATUS.MANUAL_REVIEW,
+          portalResult.reason || 'Official board verification needs staff review. Check that the matching gazette is uploaded and configured.',
+          documentId,
+        ]
       );
       if (portalResult.reason) {
         await db.execute(
